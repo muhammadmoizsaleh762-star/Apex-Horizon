@@ -1,0 +1,157 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global safety net: default deny
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() > 0 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isValidUserProfile(data) {
+      return data.keys().hasAll([
+        'uid', 'racerName', 'credits', 'xp', 'wins', 'racesPlayed', 'totalDriftScore',
+        'activeCarId', 'ownedCars', 'upgrades', 'customizations', 'controls',
+        'steeringSensitivity', 'volume', 'muted', 'cameraMode', 'createdAt', 'updatedAt'
+      ]) &&
+      data.keys().hasOnly([
+        'uid', 'racerName', 'credits', 'xp', 'wins', 'racesPlayed', 'totalDriftScore',
+        'activeCarId', 'ownedCars', 'upgrades', 'customizations', 'controls', 'transmission',
+        'steeringSensitivity', 'volume', 'muted', 'cameraMode', 'createdAt', 'updatedAt'
+      ]) &&
+      isValidId(data.uid) &&
+      data.uid == request.auth.uid &&
+      data.racerName is string && data.racerName.size() >= 1 && data.racerName.size() <= 24 &&
+      data.credits is number && data.credits >= 0 && data.credits <= 100000000 &&
+      data.xp is number && data.xp >= 0 && data.xp <= 100000000 &&
+      data.wins is number && data.wins >= 0 && data.wins <= 1000000 &&
+      data.racesPlayed is number && data.racesPlayed >= 0 && data.racesPlayed <= 1000000 &&
+      data.totalDriftScore is number && data.totalDriftScore >= 0 && data.totalDriftScore <= 1000000000 &&
+      data.activeCarId is string && data.activeCarId.size() >= 1 && data.activeCarId.size() <= 32 &&
+      data.ownedCars is list && data.ownedCars.size() >= 1 && data.ownedCars.size() <= 10 && data.ownedCars[0] is string &&
+      data.upgrades is map && data.upgrades.size() <= 12 &&
+      data.customizations is map && data.customizations.size() <= 12 &&
+      data.controls is map && data.controls.size() <= 15 &&
+      (!('transmission' in data) || data.transmission in ['auto', 'manual']) &&
+      data.steeringSensitivity is number && data.steeringSensitivity >= 0.3 && data.steeringSensitivity <= 2.5 &&
+      data.volume is number && data.volume >= 0 && data.volume <= 1 &&
+      data.muted is bool &&
+      data.cameraMode in ['chase', 'far', 'bumper', 'hood'] &&
+      data.createdAt is timestamp &&
+      data.updatedAt is timestamp;
+    }
+
+    function isValidLeaderboardEntry(data) {
+      return data.keys().hasAll([
+        'userId', 'racerName', 'carId', 'mapId', 'bestLapMs',
+        'totalTimeMs', 'driftScore', 'wins', 'rating', 'updatedAt'
+      ]) &&
+      data.keys().hasOnly([
+        'userId', 'racerName', 'carId', 'mapId', 'bestLapMs',
+        'totalTimeMs', 'driftScore', 'wins', 'rating', 'updatedAt'
+      ]) &&
+      isValidId(data.userId) &&
+      data.userId == request.auth.uid &&
+      data.racerName is string && data.racerName.size() >= 1 && data.racerName.size() <= 24 &&
+      data.carId is string && data.carId.size() >= 1 && data.carId.size() <= 32 &&
+      data.mapId in ['jungle', 'city', 'desert', 'alpine'] &&
+      data.bestLapMs is number && data.bestLapMs >= 1000 && data.bestLapMs <= 3600000 &&
+      data.totalTimeMs is number && data.totalTimeMs >= 1000 && data.totalTimeMs <= 7200000 &&
+      data.driftScore is number && data.driftScore >= 0 && data.driftScore <= 10000000 &&
+      data.wins is number && data.wins >= 0 && data.wins <= 1000000 &&
+      data.rating is number && data.rating >= 0 && data.rating <= 10000000 &&
+      data.updatedAt is timestamp;
+    }
+
+    function isValidRaceRecord(data) {
+      return data.keys().hasAll([
+        'userId', 'mapId', 'weather', 'laps', 'placement',
+        'rewardCredits', 'driftScore', 'raceTimeMs', 'createdAt'
+      ]) &&
+      data.keys().hasOnly([
+        'userId', 'mapId', 'weather', 'laps', 'placement',
+        'rewardCredits', 'driftScore', 'raceTimeMs', 'createdAt'
+      ]) &&
+      isValidId(data.userId) &&
+      data.userId == request.auth.uid &&
+      data.mapId in ['jungle', 'city', 'desert', 'alpine'] &&
+      data.weather in ['sunny', 'rain', 'autumn', 'snow', 'dynamic'] &&
+      data.laps is number && data.laps >= 1 && data.laps <= 5 &&
+      data.placement is number && data.placement >= 1 && data.placement <= 12 &&
+      data.rewardCredits is number && data.rewardCredits >= 0 && data.rewardCredits <= 50000 &&
+      data.driftScore is number && data.driftScore >= 0 && data.driftScore <= 10000000 &&
+      data.raceTimeMs is number && data.raceTimeMs >= 1000 && data.raceTimeMs <= 7200000 &&
+      data.createdAt is timestamp;
+    }
+
+    // Owner-only private profile & garage (works immediately for newly created Email/Password and Google accounts)
+    match /users/{userId} {
+      allow get: if isValidId(userId) && isOwner(userId);
+      allow create: if isValidId(userId) && isOwner(userId)
+        && isValidUserProfile(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(userId) && isOwner(userId)
+        && isValidUserProfile(incoming())
+        && incoming().uid == existing().uid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'racerName', 'credits', 'xp', 'wins', 'racesPlayed', 'totalDriftScore',
+          'activeCarId', 'ownedCars', 'upgrades', 'customizations', 'controls', 'transmission',
+          'steeringSensitivity', 'volume', 'muted', 'cameraMode', 'updatedAt'
+        ]);
+      allow delete: if false;
+    }
+
+    // Public non-PII leaderboard entries
+    match /leaderboard/{entryId} {
+      allow get: if isValidId(entryId) && existing().rating is number && existing().rating >= 0;
+      allow list: if resource.data.rating >= 0 && request.query.limit <= 50;
+      allow create: if isValidId(entryId) && isSignedIn()
+        && isValidLeaderboardEntry(incoming())
+        && entryId == request.auth.uid + '_' + incoming().mapId
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(entryId) && isSignedIn()
+        && isValidLeaderboardEntry(incoming())
+        && existing().userId == request.auth.uid
+        && incoming().userId == existing().userId
+        && incoming().mapId == existing().mapId
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'racerName', 'carId', 'bestLapMs', 'totalTimeMs', 'driftScore', 'wins', 'rating', 'updatedAt'
+        ]);
+      allow delete: if false;
+    }
+
+    // Per-user race history
+    match /raceHistory/{raceId} {
+      allow get: if isValidId(raceId) && isOwner(existing().userId);
+      allow list: if isSignedIn() && resource.data.userId == request.auth.uid && request.query.limit <= 30;
+      allow create: if isValidId(raceId) && isSignedIn()
+        && isValidRaceRecord(incoming())
+        && incoming().createdAt == request.time;
+      allow update: if false;
+      allow delete: if false;
+    }
+  }
+}

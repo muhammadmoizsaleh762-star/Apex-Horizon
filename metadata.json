@@ -1,0 +1,6 @@
+{
+  "name": "Apex Horizon",
+  "description": "Online multiplayer 3D racing game with customizable cars, upgrades, dynamic weather, day/night cycles, drifting, nitrous boost, lobbies, parties, live chat, and global leaderboards.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

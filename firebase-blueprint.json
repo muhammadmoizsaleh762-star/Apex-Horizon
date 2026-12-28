@@ -1,0 +1,121 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "User Profile",
+      "description": "Private owner-scoped racing profile, garage ownership, upgrades, customization, and control bindings.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "racerName": { "type": "string", "minLength": 1, "maxLength": 24 },
+        "credits": { "type": "number" },
+        "xp": { "type": "number" },
+        "wins": { "type": "number" },
+        "racesPlayed": { "type": "number" },
+        "totalDriftScore": { "type": "number" },
+        "activeCarId": { "type": "string", "maxLength": 32 },
+        "ownedCars": { "type": "array" },
+        "upgrades": { "type": "object" },
+        "customizations": { "type": "object" },
+        "controls": { "type": "object" },
+        "transmission": { "type": "string", "enum": ["auto", "manual"] },
+        "steeringSensitivity": { "type": "number" },
+        "volume": { "type": "number" },
+        "muted": { "type": "boolean" },
+        "cameraMode": { "type": "string", "enum": ["chase", "far", "bumper", "hood"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "uid",
+        "racerName",
+        "credits",
+        "xp",
+        "wins",
+        "racesPlayed",
+        "totalDriftScore",
+        "activeCarId",
+        "ownedCars",
+        "upgrades",
+        "customizations",
+        "controls",
+        "transmission",
+        "steeringSensitivity",
+        "volume",
+        "muted",
+        "cameraMode",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "LeaderboardEntry": {
+      "title": "Leaderboard Entry",
+      "description": "Public non-PII leaderboard record per player/map.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "racerName": { "type": "string", "minLength": 1, "maxLength": 24 },
+        "carId": { "type": "string", "maxLength": 32 },
+        "mapId": { "type": "string", "enum": ["jungle", "city", "desert", "alpine"] },
+        "bestLapMs": { "type": "number" },
+        "totalTimeMs": { "type": "number" },
+        "driftScore": { "type": "number" },
+        "wins": { "type": "number" },
+        "rating": { "type": "number" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "userId",
+        "racerName",
+        "carId",
+        "mapId",
+        "bestLapMs",
+        "totalTimeMs",
+        "driftScore",
+        "wins",
+        "rating",
+        "updatedAt"
+      ]
+    },
+    "RaceRecord": {
+      "title": "Race Record",
+      "description": "Individual race history record owned by a racer.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "mapId": { "type": "string", "enum": ["jungle", "city", "desert", "alpine"] },
+        "weather": { "type": "string", "enum": ["sunny", "rain", "autumn", "snow", "dynamic"] },
+        "laps": { "type": "number" },
+        "placement": { "type": "number" },
+        "rewardCredits": { "type": "number" },
+        "driftScore": { "type": "number" },
+        "raceTimeMs": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "userId",
+        "mapId",
+        "weather",
+        "laps",
+        "placement",
+        "rewardCredits",
+        "driftScore",
+        "raceTimeMs",
+        "createdAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Owner-only racer profile storing credits, cars, upgrades, customizations, and controls."
+    },
+    "/leaderboard/{entryId}": {
+      "schema": { "$ref": "#/entities/LeaderboardEntry" },
+      "description": "Public global leaderboard records without any PII."
+    },
+    "/raceHistory/{raceId}": {
+      "schema": { "$ref": "#/entities/RaceRecord" },
+      "description": "Per-user completed race history entries."
+    }
+  }
+}
