@@ -1,4 +1,5 @@
 import type { MapId } from './gameData.ts';
+import { buildTrackSpatialIndex, queryNearestSample, type TrackSpatialIndex } from './trackSpatialIndex.ts';
 
 export interface Vec3Like {
   x: number;
@@ -25,6 +26,7 @@ export interface TrackDefinition {
   samples: TrackPoint[];
   totalLength: number;
   controlPoints: Vec3Like[];
+  spatialIndex: TrackSpatialIndex;
 }
 
 const RAW_CONTROL_POINTS: Record<MapId, { width: number; points: Vec3Like[] }> = {
@@ -185,6 +187,7 @@ export function getTrackDefinition(mapId: MapId): TrackDefinition {
     samples,
     totalLength,
     controlPoints: pts,
+    spatialIndex: buildTrackSpatialIndex(samples, 24),
   };
   trackCache.set(mapId, def);
   return def;
@@ -205,43 +208,36 @@ export function findClosestTrackPoint(track: TrackDefinition, x: number, z: numb
   let bestDistSq = Infinity;
 
   if (hintIndex !== undefined && hintIndex >= 0 && hintIndex < n) {
-    const windowSize = 36;
+    // Tight O(1) temporal coherence window around previous frame's sample
+    const windowSize = 16;
     for (let offset = -windowSize; offset <= windowSize; offset++) {
       const idx = (hintIndex + offset + n) % n;
       const p = samples[idx];
-      const dSq = (x - p.x) ** 2 + (z - p.z) ** 2;
+      const dx = x - p.x;
+      const dz = z - p.z;
+      const dSq = dx * dx + dz * dz;
       if (dSq < bestDistSq) {
         bestDistSq = dSq;
         bestIdx = idx;
       }
     }
-    // Fallback to full scan if car wandered far from hint
-    if (bestDistSq > 1600) {
-      for (let i = 0; i < n; i++) {
-        const p = samples[i];
-        const dSq = (x - p.x) ** 2 + (z - p.z) ** 2;
-        if (dSq < bestDistSq) {
-          bestDistSq = dSq;
-          bestIdx = i;
-        }
-      }
+    // If far from hint, use exact O(1) CSR spatial hash grid instead of O(N) scan
+    if (bestDistSq > 900) {
+      const exact = queryNearestSample(track.spatialIndex, x, z);
+      bestIdx = exact.idx;
+      bestDistSq = exact.distSq;
     }
   } else {
-    for (let i = 0; i < n; i++) {
-      const p = samples[i];
-      const dSq = (x - p.x) ** 2 + (z - p.z) ** 2;
-      if (dSq < bestDistSq) {
-        bestDistSq = dSq;
-        bestIdx = i;
-      }
-    }
+    const exact = queryNearestSample(track.spatialIndex, x, z);
+    bestIdx = exact.idx;
+    bestDistSq = exact.distSq;
   }
 
   const point = samples[bestIdx];
   const relX = x - point.x;
   const relZ = z - point.z;
   const signedLateral = relX * point.nx + relZ * point.nz;
-  const absDistance = Math.hypot(relX, relZ);
+  const absDistance = Math.sqrt(bestDistSq);
 
   return {
     index: bestIdx,

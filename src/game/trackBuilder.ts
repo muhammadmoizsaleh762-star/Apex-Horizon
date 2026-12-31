@@ -317,6 +317,7 @@ export function buildTrackWorld(
   maxAnisotropy: number,
   enablePlanarReflection = true,
   isSoftwareGl = false,
+  isMobilePerf = false,
 ): BuiltTrack {
   const track = getTrackDefinition(mapId);
   const group = new THREE.Group();
@@ -666,7 +667,7 @@ export function buildTrackWorld(
   // 7. DISPLACED RIDGED-MULTIFRACTAL MOUNTAINS (real peaks, cliffs & submerged lake bed!)
   const terrainSize = 1180;
   const terrainZOffset = -105;
-  const segs = isSoftwareGl ? 112 : 148;
+  const segs = isSoftwareGl ? 96 : isMobilePerf ? 88 : 116;
   const stride = segs + 1;
   const gridHeights = new Float32Array(stride * stride);
   const terrainGeo = new THREE.PlaneGeometry(terrainSize, terrainSize, segs, segs);
@@ -853,7 +854,7 @@ export function buildTrackWorld(
   }
 
   const terrain = new THREE.Mesh(terrainGeo, groundMat);
-  terrain.castShadow = !isSoftwareGl;
+  terrain.castShadow = false;
   terrain.receiveShadow = true;
   group.add(terrain);
 
@@ -875,19 +876,49 @@ export function buildTrackWorld(
       const reflGeo = new THREE.PlaneGeometry(waterW, waterD);
       waterReflector = new Reflector(reflGeo, {
         clipBias: 0.004,
-        textureWidth: isSoftwareGl ? 256 : 512,
-        textureHeight: isSoftwareGl ? 256 : 512,
+        textureWidth: isSoftwareGl || isMobilePerf ? 256 : 384,
+        textureHeight: isSoftwareGl || isMobilePerf ? 256 : 384,
         color: 0xaabed0,
       });
       waterReflector.rotation.x = -Math.PI / 2;
       waterReflector.position.set(waterCx, waterY - 0.08, waterCz);
-      // Throttle reflection re-renders gently after frame 0 so frame 0 is always crisp & live
+      // Throttle reflection re-renders by camera-movement delta, distance to lake, and frame cadence (frame 0 always live)
       const origBeforeRender = waterReflector.onBeforeRender;
       let reflFrame = 0;
+      let lastCamX = NaN;
+      let lastCamY = NaN;
+      let lastCamZ = NaN;
+      let lastCamQx = NaN;
+      let lastCamQy = NaN;
+      const updateEvery = isSoftwareGl ? 5 : isMobilePerf ? 6 : 4;
+      const maxLakeDistSq = 340 * 340;
       waterReflector.onBeforeRender = function (renderer, scene, camera, geometry, material, groupArg) {
-        const shouldUpdate = reflFrame === 0 || reflFrame % (isSoftwareGl ? 4 : 2) === 0;
+        const cx = camera.position.x;
+        const cy = camera.position.y;
+        const cz = camera.position.z;
+        const qx = camera.quaternion.x;
+        const qy = camera.quaternion.y;
+        const isFirst = reflFrame === 0;
         reflFrame++;
-        if (!shouldUpdate) return;
+        if (!isFirst) {
+          if (mapId === 'alpine') {
+            const ldx = cx - waterCx;
+            const ldz = cz - waterCz;
+            if (ldx * ldx + ldz * ldz > maxLakeDistSq) return;
+          }
+          const mdx = cx - lastCamX;
+          const mdy = cy - lastCamY;
+          const mdz = cz - lastCamZ;
+          const moveDistSq = mdx * mdx + mdy * mdy + mdz * mdz;
+          const rotDelta = Math.abs(qx - lastCamQx) + Math.abs(qy - lastCamQy);
+          if (moveDistSq < 0.04 && rotDelta < 0.002) return;
+          if ((reflFrame - 1) % updateEvery !== 0) return;
+        }
+        lastCamX = cx;
+        lastCamY = cy;
+        lastCamZ = cz;
+        lastCamQx = qx;
+        lastCamQy = qy;
         origBeforeRender.call(this, renderer, scene, camera, geometry, material, groupArg);
       };
       group.add(waterReflector);
@@ -926,7 +957,7 @@ export function buildTrackWorld(
         uSunDir: { value: new THREE.Vector3(0.45, 0.16, -0.82).normalize() },
         uSunColor: { value: new THREE.Color(0xffb162) },
         uMistColor: { value: new THREE.Color(0xf2bfa0) },
-        uDensity: { value: 0.28 },
+        uDensity: { value: 0.34 },
       };
       const mistMat = new THREE.ShaderMaterial({
         vertexShader: LAKE_MIST_VERT,
@@ -937,9 +968,8 @@ export function buildTrackWorld(
         side: THREE.DoubleSide,
       });
       const mistLayers = [
-        { x: 52, y: waterY + 1.15, z: -84, w: 265, d: 165, ry: 0.1 },
-        { x: 78, y: waterY + 3.2, z: -96, w: 290, d: 185, ry: -0.22 },
-        { x: 108, y: waterY + 6.4, z: -108, w: 320, d: 210, ry: 0.35 },
+        { x: 56, y: waterY + 1.4, z: -86, w: 270, d: 170, ry: 0.1 },
+        { x: 90, y: waterY + 4.4, z: -100, w: 300, d: 195, ry: -0.22 },
       ];
       mistLayers.forEach((ml) => {
         const mg = new THREE.PlaneGeometry(ml.w, ml.d);
@@ -1061,7 +1091,7 @@ export function buildTrackWorld(
     };
 
     const canopyMesh = new THREE.InstancedMesh(canopyGeo, canopyMat, spots.length);
-    canopyMesh.castShadow = !isSoftwareGl;
+    canopyMesh.castShadow = !isSoftwareGl && !isMobilePerf;
     canopyMesh.receiveShadow = true;
 
     spots.forEach((sp, i) => {
@@ -1151,7 +1181,7 @@ export function buildTrackWorld(
     }
 
     // 9. INSTANCING: Thousands of curved grass tufts swaying in the mountain breeze!
-    const grassCount = mapId === 'alpine' ? 4200 : 3200;
+    const grassCount = mapId === 'alpine' ? (isMobilePerf ? 1100 : 2200) : isMobilePerf ? 900 : 1800;
     const grassSpots: { x: number; y: number; z: number; scale: number; yaw: number }[] = [];
     let gGuard = 0;
     while (grassSpots.length < grassCount && gGuard < grassCount * 6) {

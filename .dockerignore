@@ -2,5 +2,7 @@ node_modules
 dist
 .git
 .env
-.aistudio
+.env.local
+.playwright-cli
+coverage
 *.log

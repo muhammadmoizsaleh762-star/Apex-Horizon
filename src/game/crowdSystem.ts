@@ -233,25 +233,47 @@ export function buildCrowdSystem(track: TrackDefinition, mapId: MapId): CrowdSys
   heads.instanceMatrix.needsUpdate = true;
   legs.instanceMatrix.needsUpdate = true;
 
+  const sinYaws = new Float32Array(total);
+  const cosYaws = new Float32Array(total);
+  for (let i = 0; i < total; i++) {
+    sinYaws[i] = Math.sin(spectators[i].yaw);
+    cosYaws[i] = Math.cos(spectators[i].yaw);
+  }
+  let lastUpdateSec = -1;
+
   group.add(legs, torsos, heads, armsL, armsR);
 
   return {
     group,
     update: (timeSec: number, playerX: number, playerZ: number): number => {
-      // Compute crowd excitement boost when player roars past grandstands!
-      let minDist = Infinity;
+      // Squared distance check (avoids Math.hypot every frame)
+      let minDistSq = Infinity;
       for (let h = 0; h < hotZones.length; h++) {
-        const d = Math.hypot(playerX - hotZones[h].x, playerZ - hotZones[h].z);
-        if (d < minDist) minDist = d;
+        const dx = playerX - hotZones[h].x;
+        const dz = playerZ - hotZones[h].z;
+        const dSq = dx * dx + dz * dz;
+        if (dSq < minDistSq) minDistSq = dSq;
       }
-      const excitement = THREE.MathUtils.clamp(1 - minDist / 52, 0, 1);
+      const excitement = minDistSq >= 52 * 52 ? 0 : THREE.MathUtils.clamp(1 - Math.sqrt(minDistSq) / 52, 0, 1);
+
+      // Adaptive culling & throttling: skip GPU buffer uploads completely when far away
+      const initialized = lastUpdateSec >= 0;
+      if (initialized && minDistSq > 115 * 115) {
+        return excitement;
+      }
+      const minInterval = minDistSq < 55 * 55 ? 0.032 : 0.075; // ~30 Hz close, ~13 Hz mid
+      if (initialized && timeSec - lastUpdateSec < minInterval) {
+        return excitement;
+      }
+      lastUpdateSec = timeSec;
+
       const cheerSpeed = 4.2 + excitement * 7.5;
       const bounceAmp = 0.04 + excitement * 0.16;
 
       for (let i = 0; i < total; i++) {
         const sp = spectators[i];
         const wave = Math.sin(timeSec * cheerSpeed + sp.phase);
-        const hop = Math.max(0, wave) * bounceAmp;
+        const hop = wave > 0 ? wave * bounceAmp : 0;
 
         _dummy.position.set(sp.x, sp.y + hop, sp.z);
         _dummy.rotation.set(0, sp.yaw, 0);
@@ -260,19 +282,19 @@ export function buildCrowdSystem(track: TrackDefinition, mapId: MapId): CrowdSys
         torsos.setMatrixAt(i, _dummy.matrix);
         heads.setMatrixAt(i, _dummy.matrix);
 
-        // Raised cheering arms oscillating overhead!
-        const sy = Math.sin(sp.yaw);
-        const cy = Math.cos(sp.yaw);
-        const raise = (0.65 + excitement * 0.45) + wave * sp.amp;
+        // Raised cheering arms using precomputed sin/cos (zero trig per frame!)
+        const sy = sinYaws[i];
+        const cy = cosYaws[i];
+        const armAngle = 0.35 + Math.abs(0.65 + excitement * 0.45 + wave * sp.amp) * 0.45;
 
         _dummy.position.set(sp.x + cy * 0.25, sp.y + 0.96 + hop, sp.z - sy * 0.25);
-        _dummy.rotation.set(0, sp.yaw, -0.35 - Math.abs(raise) * 0.45);
+        _dummy.rotation.set(0, sp.yaw, -armAngle);
         _dummy.scale.setScalar(sp.scale);
         _dummy.updateMatrix();
         armsL.setMatrixAt(i, _dummy.matrix);
 
         _dummy.position.set(sp.x - cy * 0.25, sp.y + 0.96 + hop, sp.z + sy * 0.25);
-        _dummy.rotation.set(0, sp.yaw, 0.35 + Math.abs(raise) * 0.45);
+        _dummy.rotation.set(0, sp.yaw, armAngle);
         _dummy.scale.setScalar(sp.scale);
         _dummy.updateMatrix();
         armsR.setMatrixAt(i, _dummy.matrix);

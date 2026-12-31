@@ -282,12 +282,16 @@ export class WeatherSystem {
   private _roadTint = new THREE.Color();
   private _gndTint = new THREE.Color();
   private _tmp = new THREE.Color();
+  private lastTrackRef: BuiltTrack | null = null;
+  private lastFoliageHex = -1;
+  private foliageConverged = false;
 
   constructor(
     scene: THREE.Scene,
     sunLight: THREE.DirectionalLight,
     hemiLight: THREE.HemisphereLight,
     fillLight: THREE.DirectionalLight,
+    isMobile = false,
   ) {
     this.scene = scene;
     this.sunLight = sunLight;
@@ -371,9 +375,9 @@ export class WeatherSystem {
     }
     scene.add(this.godRayGroup);
 
-    this.rain = this.createParticles(1500, 95, 42, 0xc7e2f8, 0.28, 0.72, false);
-    this.snow = this.createParticles(900, 95, 36, 0xf8fafc, 0.44, 0.85, false);
-    this.leaves = this.createParticles(480, 88, 30, 0xffffff, 0.68, 0.92, true);
+    this.rain = this.createParticles(isMobile ? 850 : 1500, 95, 42, 0xc7e2f8, 0.28, 0.72, false);
+    this.snow = this.createParticles(isMobile ? 500 : 900, 95, 36, 0xf8fafc, 0.44, 0.85, false);
+    this.leaves = this.createParticles(isMobile ? 300 : 480, 88, 30, 0xffffff, 0.68, 0.92, true);
 
     scene.add(this.rain.points, this.snow.points, this.leaves.points);
     this.rain.points.visible = false;
@@ -583,11 +587,6 @@ export class WeatherSystem {
       Math.min(1, dt * 2),
     );
 
-    const sunAz = Math.atan2(this._sunDir.x, this._sunDir.z);
-    this.godRayGroup.position.set(anchorX, anchorY, anchorZ);
-    this.godRayGroup.rotation.y = sunAz + Math.PI;
-    this.godRayMat.uniforms.uTime.value = tNow;
-    this.godRayMat.uniforms.uSunColor.value.copy(u.uSunColor.value);
     const rayTarget =
       nightFactor > 0.85 || activeWeather === 'rain'
         ? 0.0
@@ -597,7 +596,15 @@ export class WeatherSystem {
       rayTarget,
       Math.min(1, dt * 2.5),
     );
-    this.godRayGroup.visible = this.godRayMat.uniforms.uStrength.value > 0.005;
+    const raysVisible = this.godRayMat.uniforms.uStrength.value > 0.005;
+    this.godRayGroup.visible = raysVisible;
+    if (raysVisible) {
+      const sunAz = Math.atan2(this._sunDir.x, this._sunDir.z);
+      this.godRayGroup.position.set(anchorX, anchorY, anchorZ);
+      this.godRayGroup.rotation.y = sunAz + Math.PI;
+      this.godRayMat.uniforms.uTime.value = tNow;
+      this.godRayMat.uniforms.uSunColor.value.copy(u.uSunColor.value);
+    }
 
     // Orbit directional sun around track anchor so cliff shadows stretch dramatically at golden hour
     const sunRadius = 145;
@@ -678,18 +685,31 @@ export class WeatherSystem {
           Math.min(1, dt * 2),
         );
       }
-      if (activeWeather === 'autumn' && mapId === 'jungle') {
-        track.foliageMeshes.forEach((fm) => {
-          (fm.material as THREE.MeshStandardMaterial).color.lerp(this._tmp.setHex(0xe59d52), dt * 2);
-        });
-      } else if (activeWeather === 'snow') {
-        track.foliageMeshes.forEach((fm) => {
-          (fm.material as THREE.MeshStandardMaterial).color.lerp(this._tmp.setHex(0xe2edf5), dt * 2);
-        });
-      } else {
-        track.foliageMeshes.forEach((fm) => {
-          (fm.material as THREE.MeshStandardMaterial).color.lerp(this._tmp.setHex(0xffffff), dt * 2);
-        });
+      const targetFoliageHex =
+        activeWeather === 'autumn' && mapId === 'jungle'
+          ? 0xe59d52
+          : activeWeather === 'snow'
+            ? 0xe2edf5
+            : 0xffffff;
+      if (track !== this.lastTrackRef || targetFoliageHex !== this.lastFoliageHex) {
+        this.lastTrackRef = track;
+        this.lastFoliageHex = targetFoliageHex;
+        this.foliageConverged = false;
+      }
+      if (!this.foliageConverged) {
+        const tgt = this._tmp.setHex(targetFoliageHex);
+        const alpha = Math.min(1, dt * 2);
+        let maxDiff = 0;
+        const meshes = track.foliageMeshes;
+        for (let i = 0; i < meshes.length; i++) {
+          const col = (meshes[i].material as THREE.MeshStandardMaterial).color;
+          col.lerp(tgt, alpha);
+          const diff = Math.abs(col.r - tgt.r) + Math.abs(col.g - tgt.g) + Math.abs(col.b - tgt.b);
+          if (diff > maxDiff) maxDiff = diff;
+        }
+        if (maxDiff < 0.006) {
+          this.foliageConverged = true;
+        }
       }
     }
 

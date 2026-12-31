@@ -4,13 +4,17 @@ import {
   Camera,
   Clock,
   Crown,
+  Download,
   Flame,
+  Home,
   LogIn,
   Medal,
   RotateCcw,
+  SlidersHorizontal,
   Sparkles,
   Timer,
   Trophy,
+  Users,
   Wrench,
   Zap,
 } from 'lucide-react';
@@ -38,10 +42,15 @@ interface ResultsOverlayProps {
   standings: LobbyPlayerSummary[];
   selfId: string;
   isHost: boolean;
+  isOffline?: boolean;
   isGuest?: boolean;
   rpDelta?: number;
   currentRp?: number;
+  victoryPhotoUrl?: string | null;
   onOpenAuth?: () => void;
+  onRematch: () => void;
+  onMainMenu: () => void;
+  onOpenControls: () => void;
   onReturnLobby: () => void;
   onOpenGarage: () => void;
 }
@@ -150,10 +159,15 @@ export function ResultsOverlay({
   standings,
   selfId,
   isHost,
+  isOffline = false,
   isGuest = true,
   rpDelta,
   currentRp = 0,
+  victoryPhotoUrl = null,
   onOpenAuth,
+  onRematch,
+  onMainMenu,
+  onOpenControls,
   onReturnLobby,
   onOpenGarage,
 }: ResultsOverlayProps) {
@@ -270,15 +284,17 @@ export function ResultsOverlay({
       )}
 
       <div
-        className={`hud-panel ${theme.accentBorder} rounded-2xl max-w-2xl w-full max-h-[93vh] flex flex-col overflow-hidden relative`}
+        className={`hud-panel ${theme.accentBorder} rounded-2xl max-w-[740px] w-full max-h-[93vh] flex flex-col overflow-hidden relative`}
         style={{ boxShadow: theme.frameShadow }}
       >
         {/* Top Metallic Racing Accent Strip */}
         <div className="h-1.5 w-full shrink-0" style={{ background: theme.topBar }} />
 
+        {/* Scrollable Body (Hero + Photo + Podium + Telemetry + Standings) so footer actions are NEVER clipped */}
+        <div className="flex-1 min-h-0 overflow-y-auto custom-scroll flex flex-col">
         {/* AESTHETIC CHAMPIONSHIP WINNING HERO BANNER */}
         <div
-          className={`px-5 sm:px-7 ${placement === 1 ? 'pt-3.5 pb-3' : 'pt-5 pb-4'} border-b border-white/10 shrink-0 relative overflow-hidden`}
+          className={`px-4 sm:px-7 ${placement === 1 ? 'pt-3 pb-2.5' : 'pt-4 pb-3.5'} border-b border-white/10 shrink-0 relative overflow-hidden`}
           style={{ background: theme.bannerBg }}
         >
           {/* Checkered flag diagonal watermark */}
@@ -365,29 +381,42 @@ export function ResultsOverlay({
             </div>
           </div>
 
-          {/* EXCLUSIVE 1ST PLACE CLICKED FINISH-LINE PHOTO */}
+          {/* EXCLUSIVE 1ST PLACE LIVE CAPTURED FINISH-LINE PHOTO */}
           {placement === 1 && (
             <div className="relative z-10 mt-3 -rotate-[0.45deg] rounded-lg p-1 bg-gradient-to-br from-amber-100/90 via-amber-300/70 to-amber-700/80 shadow-[0_14px_34px_rgba(0,0,0,0.72),0_0_24px_rgba(251,191,36,0.22)]">
-              <div className="relative overflow-hidden rounded-[5px] h-28 sm:h-36 bg-black">
+              <div className="relative overflow-hidden rounded-[5px] h-32 sm:h-40 bg-black">
                 <img
-                  src={firstPlaceVictoryPhoto}
-                  alt="1st place championship finish-line photo"
+                  src={victoryPhotoUrl || firstPlaceVictoryPhoto}
+                  alt="1st place live finish-line snapshot"
                   referrerPolicy="no-referrer"
-                  className="w-full h-full object-cover object-[50%_58%]"
+                  className="w-full h-full object-cover object-center"
                 />
                 <div
                   className="absolute inset-0 pointer-events-none"
                   style={{
                     background:
-                      'linear-gradient(180deg, rgba(0,0,0,0.08) 0%, transparent 45%, rgba(0,0,0,0.68) 100%)',
+                      'linear-gradient(180deg, rgba(0,0,0,0.08) 0%, transparent 45%, rgba(0,0,0,0.72) 100%)',
                   }}
                 />
-                <div className="absolute left-2.5 bottom-2 flex items-center gap-1.5 px-2 py-0.5 rounded bg-black/70 border border-amber-300/45 text-[10px] font-mono-num font-bold uppercase tracking-wider text-amber-200">
+                <div className="absolute left-2.5 bottom-2 flex items-center gap-1.5 px-2 py-0.5 rounded bg-black/75 border border-amber-300/45 text-[10px] font-mono-num font-bold uppercase tracking-wider text-amber-200">
                   <Camera className="w-3 h-3 text-amber-300" />
-                  Finish Photo · P1
+                  {victoryPhotoUrl ? 'Live Finish Photo · P1' : 'Finish Photo · P1'}
                 </div>
-                <div className="absolute right-2.5 bottom-2 text-[10px] font-mono-num font-semibold text-white/90 drop-shadow">
-                  {mapSpec.name} · {formatRaceTime(finishTimeMs)}
+                <div className="absolute right-2.5 bottom-2 flex items-center gap-2">
+                  <span className="text-[10px] font-mono-num font-semibold text-white/90 drop-shadow hidden sm:inline">
+                    {mapSpec.name} · {formatRaceTime(finishTimeMs)}
+                  </span>
+                  {victoryPhotoUrl && (
+                    <a
+                      href={victoryPhotoUrl}
+                      download={`apex-horizon-p1-${mapId}.jpg`}
+                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-amber-500 hover:bg-amber-400 text-slate-950 text-[10px] font-bold cursor-pointer transition-colors"
+                      title="Save Finish Photo"
+                    >
+                      <Download className="w-3 h-3" />
+                      Save
+                    </a>
+                  )}
                 </div>
               </div>
             </div>
@@ -540,8 +569,8 @@ export function ResultsOverlay({
           </button>
         </div>
 
-        {/* Scrollable Leaderboard Body */}
-        <div className="flex-1 min-h-0 overflow-y-auto custom-scroll p-4 sm:p-5">
+        {/* Leaderboard Body */}
+        <div className="p-4 sm:p-5">
           {view === 'race' ? (
             <table className="w-full text-left text-xs border-collapse">
               <thead>
@@ -652,30 +681,61 @@ export function ResultsOverlay({
             </table>
           )}
         </div>
+        </div>
 
-        {/* Footer Actions */}
-        <div className="p-4 border-t border-white/10 flex flex-wrap gap-2.5 shrink-0 bg-black/35">
+        {/* Pinned Footer Actions — Always Visible on Every Screen Size */}
+        <div className="px-3 py-2.5 sm:px-4 sm:py-3 border-t border-white/15 flex flex-wrap items-center gap-1.5 sm:gap-2 shrink-0 bg-[#080c12]/95">
           <button
-            onClick={onReturnLobby}
-            className="flex-1 min-w-[160px] py-2.5 px-4 bg-amber-500 hover:bg-amber-400 text-slate-950 font-display font-bold tracking-wide text-sm rounded-lg flex items-center justify-center gap-2 cursor-pointer transition-colors"
+            type="button"
+            onClick={onRematch}
+            className="flex-1 min-w-[96px] py-2 sm:py-2.5 px-3 bg-amber-500 hover:bg-amber-400 text-slate-950 font-display font-bold tracking-wide text-xs sm:text-sm rounded-lg flex items-center justify-center gap-1.5 whitespace-nowrap cursor-pointer transition-colors shadow-[0_0_20px_rgba(245,158,11,0.28)]"
           >
-            <RotateCcw className="w-4 h-4" />
-            {isHost ? 'Back to Lobby' : 'Leave to Lobbies'}
+            <RotateCcw className="w-3.5 h-3.5 sm:w-4 sm:h-4 shrink-0" />
+            Rematch
           </button>
           <button
-            onClick={onOpenGarage}
-            className="py-2.5 px-4 bg-white/10 hover:bg-white/20 text-white font-semibold text-sm rounded-lg flex items-center justify-center gap-2 cursor-pointer transition-colors"
+            type="button"
+            onClick={onMainMenu}
+            className="flex-1 min-w-[96px] py-2 sm:py-2.5 px-2.5 bg-white/10 hover:bg-white/20 border border-white/10 text-white font-semibold text-xs sm:text-sm rounded-lg flex items-center justify-center gap-1.5 whitespace-nowrap cursor-pointer transition-colors"
           >
-            <Wrench className="w-4 h-4" />
+            <Home className="w-3.5 h-3.5 sm:w-4 sm:h-4 shrink-0 text-amber-300" />
+            Main Menu
+          </button>
+          <button
+            type="button"
+            onClick={onOpenControls}
+            className="py-2 sm:py-2.5 px-2.5 sm:px-3 bg-white/10 hover:bg-white/20 border border-white/10 text-white font-semibold text-xs sm:text-sm rounded-lg flex items-center justify-center gap-1.5 whitespace-nowrap cursor-pointer transition-colors"
+          >
+            <SlidersHorizontal className="w-3.5 h-3.5 sm:w-4 sm:h-4 shrink-0 text-cyan-300" />
+            Controls
+          </button>
+          <button
+            type="button"
+            onClick={onOpenGarage}
+            className="py-2 sm:py-2.5 px-2.5 sm:px-3 bg-white/10 hover:bg-white/20 border border-white/10 text-white font-semibold text-xs sm:text-sm rounded-lg flex items-center justify-center gap-1.5 whitespace-nowrap cursor-pointer transition-colors"
+          >
+            <Wrench className="w-3.5 h-3.5 sm:w-4 sm:h-4 shrink-0 text-slate-200" />
             Garage
           </button>
+          {!isOffline && (
+            <button
+              type="button"
+              onClick={onReturnLobby}
+              className="py-2 sm:py-2.5 px-2.5 sm:px-3 bg-white/[0.06] hover:bg-white/15 border border-white/10 text-slate-200 font-semibold text-xs sm:text-sm rounded-lg flex items-center justify-center gap-1.5 whitespace-nowrap cursor-pointer transition-colors"
+            >
+              <Users className="w-3.5 h-3.5 sm:w-4 sm:h-4 shrink-0 text-slate-300" />
+              {isHost ? 'Lobby' : 'Lobbies'}
+            </button>
+          )}
           {isGuest && onOpenAuth && (
             <button
+              type="button"
               onClick={onOpenAuth}
-              className="py-2.5 px-4 bg-cyan-500/20 hover:bg-cyan-500/30 border border-cyan-400/45 text-cyan-200 font-semibold text-sm rounded-lg flex items-center justify-center gap-2 cursor-pointer transition-colors"
+              className="py-2 sm:py-2.5 px-2.5 sm:px-3 bg-cyan-500/20 hover:bg-cyan-500/30 border border-cyan-400/45 text-cyan-200 font-semibold text-xs sm:text-sm rounded-lg flex items-center justify-center gap-1.5 whitespace-nowrap cursor-pointer transition-colors"
+              title="Save Progress"
             >
-              <LogIn className="w-4 h-4" />
-              Save Progress
+              <LogIn className="w-3.5 h-3.5 sm:w-4 sm:h-4 shrink-0" />
+              Save
             </button>
           )}
         </div>

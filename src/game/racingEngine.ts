@@ -17,11 +17,18 @@ import {
   type WeatherId,
 } from '../shared/gameData';
 import { findClosestTrackPoint, getSpawnTransform } from '../shared/trackData';
+import { computeRacePosition } from '../shared/trackSpatialIndex';
 import { buildCarMesh, type CarRig } from './carBuilder';
 import { buildCrowdSystem, type CrowdSystem } from './crowdSystem';
+import { detectMobileOrTablet } from './deviceDetect';
 import { buildInteriorView, type InteriorViewRig } from './interiorView';
-import { stepHandbrakeAndDrift } from './physicsMath';
+import { stepHandbrakeAndDrift, stepLongitudinalSpeed } from './physicsMath';
 import { RobotDriver } from './robotDriver';
+import {
+  applyShowroomDrag,
+  applyShowroomZoom,
+  SHOWROOM_LIMITS,
+} from './showroomCamera';
 import { SoundEngine } from './soundEngine';
 import { createProceduralTextures, type ProceduralTextureSet } from './textures';
 import { buildTrackWorld, type BuiltTrack } from './trackBuilder';
@@ -114,6 +121,10 @@ const _camLookAt = new THREE.Vector3();
 const _skidDummy = new THREE.Object3D();
 const MAX_SKIDMARKS = 260;
 
+function buildCarKey(carId: string, c: CarCustomization): string {
+  return `${carId}|${c.paintColor}|${c.spoiler}|${c.rims}|${c.hood}|${c.underglow}|${c.caliper}`;
+}
+
 export class RacingEngine {
   private container: HTMLElement;
   private renderer: THREE.WebGLRenderer;
@@ -129,6 +140,14 @@ export class RacingEngine {
   private weatherSystem: WeatherSystem;
   private sound: SoundEngine;
   private isSoftwareGl: boolean;
+  private isMobilePerf: boolean;
+  private dynamicPixelRatio = 1;
+  private emaFrameMs = 16.67;
+  private perfWarmupFrames = 0;
+  private lowPerfMode = false;
+  private shadowFrame = 0;
+  private finishPhotoDataUrl: string | null = null;
+  private captureCanvas: HTMLCanvasElement | null = null;
   private envKey = '';
   private currentEnvTex: THREE.Texture | null = null;
 
@@ -205,7 +224,19 @@ export class RacingEngine {
   private raceElapsedLocal = 0;
   private wrongWay = false;
   private cameraShake = 0;
-  private showroomAngle = 2.65;
+  private showroomAngle: number = SHOWROOM_LIMITS.defaultYaw;
+  private showroomTargetAngle: number = SHOWROOM_LIMITS.defaultYaw;
+  private showroomPitch: number = SHOWROOM_LIMITS.defaultPitch;
+  private showroomTargetPitch: number = SHOWROOM_LIMITS.defaultPitch;
+  private showroomDist: number = SHOWROOM_LIMITS.defaultDist;
+  private showroomTargetDist: number = SHOWROOM_LIMITS.defaultDist;
+  private showroomDragging = false;
+  private showroomLastX = 0;
+  private showroomLastY = 0;
+  private showroomPointerId: number | null = null;
+  private showroomIdleTimer = 0;
+  private showroomActivePointers = new Map<number, { x: number; y: number }>();
+  private showroomLastPinchDist: number | null = null;
   private smokeTimer = 0;
   private sparkTimer = 0;
   private hudEmitTimer = 0;
@@ -223,6 +254,10 @@ export class RacingEngine {
   private lastFrameTime = performance.now();
   private disposed = false;
   private remoteTelemetryMap = new Map<string, RacerTelemetry>();
+  private opponentProgressBuf: number[] = [];
+  private minimapDotPool: { id: string; x: number; z: number; isSelf: boolean; color: string }[] = [];
+  private minimapRacersBuf: { id: string; x: number; z: number; isSelf: boolean; color: string }[] = [];
+  private lastKnownPosition = 1;
 
   constructor(
     container: HTMLElement,
@@ -234,8 +269,13 @@ export class RacingEngine {
       onCameraCycle?: (next: CameraMode) => void;
       onTransmissionChange?: (next: 'auto' | 'manual') => void;
       onOpenChat?: () => void;
+      onLoadProgress?: (pct: number, label: string) => void;
     },
   ) {
+    const reportLoad = (pct: number, label: string) => {
+      callbacks.onLoadProgress?.(pct, label);
+    };
+    reportLoad(10, 'Initializing 3D renderer...');
     this.container = container;
     this.config = initialConfig;
     this.sound = sound;
@@ -259,20 +299,26 @@ export class RacingEngine {
       }
     })();
 
+    this.isMobilePerf = detectMobileOrTablet();
+    this.dynamicPixelRatio = this.isSoftwareGl || this.isMobilePerf ? 1 : Math.min(window.devicePixelRatio || 1, 1.35);
+
     const renderer = new THREE.WebGLRenderer({
-      antialias: !this.isSoftwareGl,
+      antialias: !this.isSoftwareGl && !this.isMobilePerf,
       powerPreference: 'high-performance',
     });
     renderer.outputColorSpace = THREE.SRGBColorSpace;
     renderer.toneMapping = THREE.ACESFilmicToneMapping;
     renderer.toneMappingExposure = 1.08;
-    renderer.setPixelRatio(this.isSoftwareGl ? 1 : Math.min(window.devicePixelRatio, 1.5));
+    renderer.setPixelRatio(this.dynamicPixelRatio);
     renderer.shadowMap.enabled = !this.isSoftwareGl;
-    renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+    renderer.shadowMap.autoUpdate = false;
+    renderer.shadowMap.needsUpdate = !this.isSoftwareGl;
+    renderer.shadowMap.type = THREE.PCFShadowMap;
     renderer.setSize(container.clientWidth || window.innerWidth, container.clientHeight || window.innerHeight);
     renderer.domElement.style.display = 'block';
     renderer.domElement.style.width = '100%';
     renderer.domElement.style.height = '100%';
+    renderer.domElement.style.touchAction = 'none';
     container.appendChild(renderer.domElement);
     this.renderer = renderer;
 
@@ -294,7 +340,10 @@ export class RacingEngine {
     this.sunLight = new THREE.DirectionalLight(0xffb162, 2.5);
     this.sunLight.position.set(55, 42, -55);
     this.sunLight.castShadow = !this.isSoftwareGl;
-    this.sunLight.shadow.mapSize.set(this.isSoftwareGl ? 1024 : 2048, this.isSoftwareGl ? 1024 : 2048);
+    this.sunLight.shadow.mapSize.set(
+      this.isSoftwareGl || this.isMobilePerf ? 1024 : 2048,
+      this.isSoftwareGl || this.isMobilePerf ? 1024 : 2048,
+    );
     this.sunLight.shadow.camera.left = -95;
     this.sunLight.shadow.camera.right = 95;
     this.sunLight.shadow.camera.top = 95;
@@ -303,18 +352,18 @@ export class RacingEngine {
     this.sunLight.shadow.camera.far = 360;
     this.sunLight.shadow.bias = -0.0005;
     this.sunLight.shadow.normalBias = 0.06;
-    this.sunLight.shadow.radius = 4.5;
+    this.sunLight.shadow.radius = 2.2;
     scene.add(this.sunLight, this.sunLight.target);
 
     this.fillLight = new THREE.DirectionalLight(0x94a3b8, 0.45);
     this.fillLight.position.set(-40, 25, 35);
     scene.add(this.fillLight);
 
-    // Lightweight HDR Emissive Bloom pipeline (no expensive MSAA float resolve, quarter-res blur)
-    if (!this.isSoftwareGl) {
+    // Lightweight HDR Emissive Bloom pipeline (desktop non-software GPUs only; mobile uses native ACES pass)
+    if (!this.isSoftwareGl && !this.isMobilePerf) {
       const cw = Math.max(1, container.clientWidth || window.innerWidth);
       const ch = Math.max(1, container.clientHeight || window.innerHeight);
-      const pr = Math.min(window.devicePixelRatio, 1.5);
+      const pr = this.dynamicPixelRatio;
       this.composerTarget = new THREE.WebGLRenderTarget(Math.floor(cw * pr), Math.floor(ch * pr), {
         type: THREE.HalfFloatType,
         samples: 0,
@@ -333,8 +382,9 @@ export class RacingEngine {
       this.composer.addPass(new OutputPass());
     }
 
+    reportLoad(32, 'Generating surface textures & lighting...');
     this.textures = createProceduralTextures(renderer.capabilities.getMaxAnisotropy());
-    this.weatherSystem = new WeatherSystem(scene, this.sunLight, this.hemiLight, this.fillLight);
+    this.weatherSystem = new WeatherSystem(scene, this.sunLight, this.hemiLight, this.fillLight, this.isMobilePerf);
     this.updateEnvironmentIfNeeded();
 
     // Smoke & Nitro spark sprite pool
@@ -418,20 +468,176 @@ export class RacingEngine {
     this.camera.add(this.interiorView.group);
     scene.add(this.camera);
 
+    reportLoad(56, 'Building circuit terrain & atmosphere...');
     this.rebuildWorldIfNeeded();
+    reportLoad(78, 'Assembling car & cockpit...');
     this.rebuildPlayerCarIfNeeded();
     this.placeAtSpawn();
+    reportLoad(92, 'Compiling WebGL shaders...');
     if (!this.isSoftwareGl) {
       renderer.compile(scene, this.camera);
     }
+    reportLoad(100, 'Ready to race');
 
     window.addEventListener('resize', this.handleResize);
     window.addEventListener('keydown', this.handleKeyDown);
     window.addEventListener('keyup', this.handleKeyUp);
+    const dom = renderer.domElement;
+    dom.addEventListener('pointerdown', this.handleShowroomPointerDown);
+    dom.addEventListener('pointermove', this.handleShowroomPointerMove);
+    dom.addEventListener('pointerup', this.handleShowroomPointerUp);
+    dom.addEventListener('pointercancel', this.handleShowroomPointerUp);
+    dom.addEventListener('wheel', this.handleShowroomWheel, { passive: false });
+    dom.addEventListener('dblclick', this.handleShowroomDoubleClick);
 
     this.lastFrameTime = performance.now();
     this.tick();
   }
+
+  public getLastFinishPhoto(): string | null {
+    return this.finishPhotoDataUrl;
+  }
+
+  public captureFinishPhoto(): string | null {
+    if (this.disposed) return null;
+    try {
+      const wasHood = this.config.cameraMode === 'hood';
+      const savedPos = this.camera.position.clone();
+      const savedQuat = this.camera.quaternion.clone();
+      const savedFov = this.camera.fov;
+      const savedRootVis = this.playerRig?.root.visible ?? true;
+      const savedInteriorVis = this.interiorView.group.visible;
+
+      // If player finished in cockpit view, pull back to a heroic rear-3/4 angle so their car is clearly visible in the photo
+      if (wasHood && this.playerRig) {
+        this.playerRig.root.visible = true;
+        this.interiorView.group.visible = false;
+        const fx = Math.sin(this.yaw);
+        const fz = Math.cos(this.yaw);
+        const rx = -fz;
+        const rz = fx;
+        this.camera.position.set(this.px - fx * 6.4 + rx * 2.1, this.py + 2.2, this.pz - fz * 6.4 + rz * 2.1);
+        this.camera.lookAt(this.px + fx * 1.6, this.py + 1.0, this.pz + fz * 1.6);
+        this.camera.fov = 52;
+        this.camera.updateProjectionMatrix();
+      }
+
+      // Synchronous direct render guarantees a non-blank frame without preserveDrawingBuffer overhead
+      this.renderer.render(this.scene, this.camera);
+
+      const src = this.renderer.domElement;
+      const maxW = 920;
+      const scale = src.width > maxW ? maxW / src.width : 1;
+      const w = Math.max(320, Math.round(src.width * scale));
+      const h = Math.max(180, Math.round(src.height * scale));
+      if (!this.captureCanvas) {
+        this.captureCanvas = document.createElement('canvas');
+      }
+      this.captureCanvas.width = w;
+      this.captureCanvas.height = h;
+      const ctx = this.captureCanvas.getContext('2d');
+      let dataUrl: string | null = null;
+      if (ctx) {
+        ctx.drawImage(src, 0, 0, w, h);
+        dataUrl = this.captureCanvas.toDataURL('image/jpeg', 0.86);
+      }
+
+      if (wasHood && this.playerRig) {
+        this.playerRig.root.visible = savedRootVis;
+        this.interiorView.group.visible = savedInteriorVis;
+        this.camera.position.copy(savedPos);
+        this.camera.quaternion.copy(savedQuat);
+        this.camera.fov = savedFov;
+        this.camera.updateProjectionMatrix();
+      }
+
+      this.finishPhotoDataUrl = dataUrl;
+      return dataUrl;
+    } catch {
+      return null;
+    }
+  }
+
+  private handleShowroomPointerDown = (e: PointerEvent): void => {
+    if (this.config.mode !== 'showroom') return;
+    this.showroomActivePointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    this.showroomIdleTimer = 0;
+    if (this.showroomActivePointers.size === 1) {
+      this.showroomDragging = true;
+      this.showroomPointerId = e.pointerId;
+      this.showroomLastX = e.clientX;
+      this.showroomLastY = e.clientY;
+      this.renderer.domElement.setPointerCapture?.(e.pointerId);
+    } else if (this.showroomActivePointers.size === 2) {
+      this.showroomDragging = false;
+      const pts = Array.from(this.showroomActivePointers.values());
+      this.showroomLastPinchDist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y);
+    }
+  };
+
+  private handleShowroomPointerMove = (e: PointerEvent): void => {
+    if (this.config.mode !== 'showroom') return;
+    if (this.showroomActivePointers.has(e.pointerId)) {
+      this.showroomActivePointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    }
+    if (this.showroomActivePointers.size === 2) {
+      const pts = Array.from(this.showroomActivePointers.values());
+      const dist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y);
+      if (this.showroomLastPinchDist !== null) {
+        const next = applyShowroomZoom(
+          { yaw: this.showroomTargetAngle, pitch: this.showroomTargetPitch, dist: this.showroomTargetDist },
+          (this.showroomLastPinchDist - dist) * 4.2,
+        );
+        this.showroomTargetDist = next.dist;
+      }
+      this.showroomLastPinchDist = dist;
+      this.showroomIdleTimer = 0;
+      return;
+    }
+    if (!this.showroomDragging || e.pointerId !== this.showroomPointerId) return;
+    const dx = e.clientX - this.showroomLastX;
+    const dy = e.clientY - this.showroomLastY;
+    this.showroomLastX = e.clientX;
+    this.showroomLastY = e.clientY;
+    const next = applyShowroomDrag(
+      { yaw: this.showroomTargetAngle, pitch: this.showroomTargetPitch, dist: this.showroomTargetDist },
+      dx,
+      dy,
+    );
+    this.showroomTargetAngle = next.yaw;
+    this.showroomTargetPitch = next.pitch;
+    this.showroomIdleTimer = 0;
+  };
+
+  private handleShowroomPointerUp = (e: PointerEvent): void => {
+    this.showroomActivePointers.delete(e.pointerId);
+    if (this.showroomActivePointers.size < 2) {
+      this.showroomLastPinchDist = null;
+    }
+    if (e.pointerId === this.showroomPointerId) {
+      this.showroomDragging = false;
+      this.showroomPointerId = null;
+    }
+  };
+
+  private handleShowroomWheel = (e: WheelEvent): void => {
+    if (this.config.mode !== 'showroom') return;
+    e.preventDefault();
+    const next = applyShowroomZoom(
+      { yaw: this.showroomTargetAngle, pitch: this.showroomTargetPitch, dist: this.showroomTargetDist },
+      e.deltaY,
+    );
+    this.showroomTargetDist = next.dist;
+    this.showroomIdleTimer = 0;
+  };
+
+  private handleShowroomDoubleClick = (): void => {
+    if (this.config.mode !== 'showroom') return;
+    this.showroomTargetAngle = SHOWROOM_LIMITS.defaultYaw;
+    this.showroomTargetPitch = SHOWROOM_LIMITS.defaultPitch;
+    this.showroomTargetDist = SHOWROOM_LIMITS.defaultDist;
+    this.showroomIdleTimer = 0;
+  };
 
   private getAdaptiveFov(baseVerticalFov: number): number {
     if (this.camera.aspect >= 1) return baseVerticalFov;
@@ -577,6 +783,7 @@ export class RacingEngine {
     this.maxCheckpoint = 0;
     this.lastFraction = 0.99;
     this.finishedEmitted = false;
+    this.finishPhotoDataUrl = null;
     this.raceElapsedLocal = 0;
     this.wrongWay = false;
     this.latestDriftEvent = null;
@@ -629,6 +836,7 @@ export class RacingEngine {
       this.renderer.capabilities.getMaxAnisotropy(),
       true,
       this.isSoftwareGl,
+      this.isMobilePerf,
     );
     this.scene.add(this.builtTrack.group);
 
@@ -644,7 +852,7 @@ export class RacingEngine {
   }
 
   private rebuildPlayerCarIfNeeded(): void {
-    const key = `${this.config.carId}|${JSON.stringify(this.config.customization)}`;
+    const key = buildCarKey(this.config.carId, this.config.customization);
     if (key === this.playerCarKey && this.playerRig) return;
     if (this.playerRig) {
       this.scene.remove(this.playerRig.root);
@@ -681,7 +889,7 @@ export class RacingEngine {
       this.config.players.forEach((p, idx) => {
         if (p.id === this.config.selfId) return;
         activeIds.add(p.id);
-        const key = `${p.carId}|${JSON.stringify(p.customization)}`;
+        const key = buildCarKey(p.carId, p.customization);
         const existing = this.remoteCars.get(p.id);
         if (existing && existing.carKey === key) return;
         if (existing) {
@@ -872,8 +1080,33 @@ export class RacingEngine {
   private tick = (): void => {
     if (this.disposed) return;
     const now = performance.now();
-    const dt = Math.min(0.05, Math.max(0.004, (now - this.lastFrameTime) / 1000));
+    const rawFrameMs = Math.min(120, Math.max(1, now - this.lastFrameTime));
+    const dt = Math.min(0.05, Math.max(0.004, rawFrameMs / 1000));
     this.lastFrameTime = now;
+
+    // Adaptive EMA frame-time scaler: drop pixel ratio to 1.0 and bypass EffectComposer if sustained frame time exceeds 24ms
+    if (!this.isSoftwareGl && !this.lowPerfMode) {
+      this.emaFrameMs = this.emaFrameMs * 0.92 + rawFrameMs * 0.08;
+      this.perfWarmupFrames++;
+      if (this.perfWarmupFrames > 60 && this.emaFrameMs > 24) {
+        this.lowPerfMode = true;
+        if (this.dynamicPixelRatio > 1) {
+          this.dynamicPixelRatio = 1;
+          this.renderer.setPixelRatio(1);
+          this.composer?.setPixelRatio(1);
+          this.handleResize();
+        }
+      }
+    }
+
+    // Throttle shadow-map re-renders to cut shadow pass cost by 50–67%
+    if (!this.isSoftwareGl) {
+      const shadowEvery = this.lowPerfMode || this.isMobilePerf ? 3 : 2;
+      this.shadowFrame++;
+      if (this.shadowFrame % shadowEvery === 0) {
+        this.renderer.shadowMap.needsUpdate = true;
+      }
+    }
 
     const atm = this.weatherSystem.update(
       dt,
@@ -891,15 +1124,29 @@ export class RacingEngine {
     this.crowdExcitement = this.crowdSystem ? this.crowdSystem.update(now * 0.001, this.px, this.pz) : 0;
 
     if (this.config.mode === 'showroom') {
-      this.showroomAngle += dt * 0.22;
+      if (!this.showroomDragging && this.showroomActivePointers.size === 0) {
+        this.showroomIdleTimer += dt;
+        // Gently resume showcase turntable after 4s of inactivity
+        if (this.showroomIdleTimer > 4.0) {
+          this.showroomTargetAngle += dt * 0.16;
+        }
+      }
+      const damp = 1 - Math.exp(-9 * dt);
+      this.showroomAngle = THREE.MathUtils.lerp(this.showroomAngle, this.showroomTargetAngle, damp);
+      this.showroomPitch = THREE.MathUtils.lerp(this.showroomPitch, this.showroomTargetPitch, damp);
+      this.showroomDist = THREE.MathUtils.lerp(this.showroomDist, this.showroomTargetDist, damp);
+
       const isPortrait = this.camera.aspect < 1;
-      const dist = isPortrait ? 8.2 : 6.9;
+      const dist = this.showroomDist * (isPortrait ? 1.18 : 1.0);
       const cx = this.px + Math.sin(this.showroomAngle) * dist;
       const cz = this.pz + Math.cos(this.showroomAngle) * dist;
-      this.camera.position.lerp(_camTargetPos.set(cx, this.py + (isPortrait ? 2.1 : 2.05), cz), 1 - Math.exp(-5 * dt));
+      this.camera.position.lerp(_camTargetPos.set(cx, this.py + this.showroomPitch, cz), 1 - Math.exp(-9 * dt));
       this.camera.lookAt(this.px, this.py + (isPortrait ? 0.15 : 0.9), this.pz);
-      this.camera.fov = THREE.MathUtils.damp(this.camera.fov, this.getAdaptiveFov(44), 5, dt);
-      this.camera.updateProjectionMatrix();
+      const nextFov = THREE.MathUtils.damp(this.camera.fov, this.getAdaptiveFov(44), 5, dt);
+      if (Math.abs(nextFov - this.camera.fov) > 0.01) {
+        this.camera.fov = nextFov;
+        this.camera.updateProjectionMatrix();
+      }
       (this.speedLines.material as THREE.LineBasicMaterial).opacity = 0;
       this.interiorView.setTelemetry({
         steerAngle: 0,
@@ -916,14 +1163,23 @@ export class RacingEngine {
 
       if (this.playerRig) {
         this.playerRig.root.visible = true;
-        this.playerRig.headlightBeams.forEach((b) => (b.intensity = headIntensity * 0.65));
+        this.playerRig.headlightBeams.forEach((b) => {
+          b.intensity = headIntensity * 0.65;
+          b.visible = atm.nightFactor > 0.12 || atm.activeWeather === 'rain';
+        });
         this.playerRig.headlightMat.emissiveIntensity = 1.9 + atm.nightFactor * 2.5;
         this.playerRig.brakeLightsMat.emissiveIntensity = 1.4 + atm.nightFactor * 1.8;
         this.playerRig.tailGlowSprites.forEach((s) => (s.material.opacity = 0.28 + atm.nightFactor * 0.35));
         this.playerRig.nitrousFlames.forEach((f) => (f.visible = false));
         this.playerRig.nitrousInnerCores.forEach((f) => (f.visible = false));
         this.playerRig.nitrousHalos.forEach((h) => (h.visible = false));
-        if (this.playerRig.nitrousLight) this.playerRig.nitrousLight.intensity = 0;
+        if (this.playerRig.nitrousLight) {
+          this.playerRig.nitrousLight.intensity = 0;
+          this.playerRig.nitrousLight.visible = false;
+        }
+        if (this.playerRig.underglowLight) {
+          this.playerRig.underglowLight.visible = atm.nightFactor > 0.15;
+        }
       }
       this.sound.updateTelemetry({
         active: false, speedKmh: 0, maxSpeedKmh: 220, throttle: false, drifting: false, driftIntensity: 0, nitrous: false, raining: atm.activeWeather === 'rain', crowdExcitement: this.crowdExcitement,
@@ -1013,11 +1269,13 @@ export class RacingEngine {
     }
 
     if (this.bloomPass) {
-      const targetBloom = 0.28 + atm.nightFactor * 0.2 + atm.sunsetBand * 0.04 + (this.nitrousActive ? 0.16 : 0);
+      const targetBloom = this.lowPerfMode
+        ? Math.min(0.18, 0.14 + atm.nightFactor * 0.08)
+        : 0.28 + atm.nightFactor * 0.2 + atm.sunsetBand * 0.04 + (this.nitrousActive ? 0.16 : 0);
       this.bloomPass.strength = THREE.MathUtils.lerp(this.bloomPass.strength, targetBloom, Math.min(1, dt * 6));
     }
 
-    if (this.composer && !this.isSoftwareGl) {
+    if (this.composer && !this.isSoftwareGl && !this.lowPerfMode) {
       this.composer.render();
     } else {
       this.renderer.render(this.scene, this.camera);
@@ -1139,25 +1397,25 @@ export class RacingEngine {
       accelFactor = (activeGear > 0 ? gearTorque[Math.min(5, activeGear - 1)] : 1.0) * catchUpAccelMult;
     }
 
-    // Longitudinal forces — handbrake drift response is handled cleanly by stepHandbrakeAndDrift()
+    // Longitudinal forces — braking/S cleanly overrides throttle & reverses in both auto and manual modes
     if (this.driftExitBoostTimer > 0) this.driftExitBoostTimer = Math.max(0, this.driftExitBoostTimer - dt);
-    const hasDriftBoost = this.driftExitBoostTimer > 0 && throttle && !handbrake;
-    if (throttle && !handbrake) {
-      if (this.config.transmission === 'manual' && activeGear === -1) {
-        if (vForward > -effMaxSpeed) vForward -= stats.accel * accelFactor * dt;
-      } else if (vForward < effMaxSpeed * (hasDriftBoost ? 1.12 : 1.0)) {
-        const boostAccel = this.nitrousActive ? 1.78 : hasDriftBoost ? 1.38 : 1.0;
-        vForward += stats.accel * accelFactor * boostAccel * dt;
-      }
-    }
-
-    if (braking && !handbrake) {
-      if (vForward > 1.8) {
-        vForward -= stats.brakes * dt;
-      } else if (this.config.transmission === 'auto' || activeGear === -1) {
-        vForward -= stats.accel * 0.58 * dt;
-      }
-    }
+    const hasDriftBoost = this.driftExitBoostTimer > 0 && throttle && !handbrake && !braking;
+    vForward = stepLongitudinalSpeed({
+      vForward,
+      throttle,
+      braking,
+      handbrake,
+      transmission: this.config.transmission,
+      activeGear,
+      statsAccel: stats.accel,
+      statsBrakes: stats.brakes,
+      accelFactor,
+      effMaxSpeed,
+      maxSpeedMs,
+      nitrousActive: this.nitrousActive,
+      hasDriftBoost,
+      dt,
+    });
 
     // Trigger snappy mini-turbo exit pulse when cleanly releasing handbrake or straightening out of a sustained drift!
     const exitedHandbrake = this.wasHandbrake && !handbrake;
@@ -1201,9 +1459,10 @@ export class RacingEngine {
     const exitBoostCap = hasDriftBoost ? 1.12 : 1.0;
     vForward = THREE.MathUtils.clamp(
       vForward,
-      -maxSpeedMs * 0.34,
+      -maxSpeedMs * 0.38,
       maxSpeedMs * boostMult * exitBoostCap * (offRoad ? 0.68 : 1.0),
     );
+    const displayGear = vForward < -0.5 ? -1 : activeGear;
 
     const nfx = Math.sin(this.yaw);
     const nfz = Math.cos(this.yaw);
@@ -1322,6 +1581,8 @@ export class RacingEngine {
         if (this.liveDriftPoints > 0) this.bankDrift(false);
         this.finishedEmitted = true;
         this.netEmitTimer = 0;
+        // Snap the live finish-line photo at the exact moment of crossing!
+        this.finishPhotoDataUrl = this.captureFinishPhoto();
         this.sound.playFinishFanfare();
         this.emitTelemetryNow(true, speedMs, this.config.laps + 0.01);
       } else {
@@ -1356,7 +1617,10 @@ export class RacingEngine {
         s.scale.set(brakeLit ? 2.2 : 1.45, brakeLit ? 1.0 : 0.72, 1);
       });
       this.playerRig.headlightMat.emissiveIntensity = 1.8 + nightFactor * 2.8;
-      this.playerRig.headlightBeams.forEach((b) => (b.intensity = headIntensity));
+      this.playerRig.headlightBeams.forEach((b) => {
+        b.intensity = headIntensity;
+        b.visible = nightFactor > 0.12 || activeWeather === 'rain';
+      });
 
       this.playerRig.nitrousFlames.forEach((f) => {
         f.visible = this.nitrousActive;
@@ -1379,7 +1643,11 @@ export class RacingEngine {
         }
       });
       if (this.playerRig.nitrousLight) {
+        this.playerRig.nitrousLight.visible = this.nitrousActive;
         this.playerRig.nitrousLight.intensity = this.nitrousActive ? 18 + Math.random() * 10 : 0;
+      }
+      if (this.playerRig.underglowLight) {
+        this.playerRig.underglowLight.visible = nightFactor > 0.15;
       }
     }
 
@@ -1454,7 +1722,7 @@ export class RacingEngine {
     this.interiorView.setTelemetry({
       steerAngle: this.steerAngle,
       speedKmh,
-      gearLabel: activeGear === -1 ? 'R' : String(activeGear),
+      gearLabel: displayGear === -1 ? 'R' : String(displayGear),
       rpmNorm: rpmNormNow,
       nitrousPct: this.nitrousAmount,
       nitrousActive: this.nitrousActive,
@@ -1502,13 +1770,6 @@ export class RacingEngine {
       crowdExcitement: this.crowdExcitement,
     });
 
-    const allProgress: { id: string; prog: number }[] = [{ id: this.config.selfId, prog: totalProgress }];
-    this.remoteTelemetryMap.forEach((rt, id) => {
-      allProgress.push({ id, prog: rt.progress });
-    });
-    allProgress.sort((a, b) => b.prog - a.prog);
-    const position = Math.max(1, allProgress.findIndex((p) => p.id === this.config.selfId) + 1);
-
     this.netEmitTimer += dt;
     if (this.config.raceActive) {
       if (!this.finishedEmitted && this.netEmitTimer >= 0.065) {
@@ -1521,8 +1782,16 @@ export class RacingEngine {
     }
 
     this.hudEmitTimer += dt;
-    if (this.hudEmitTimer >= 0.065) {
+    if (this.hudEmitTimer >= 0.075) {
       this.hudEmitTimer = 0;
+
+      // Zero-allocation O(K) single-pass race rank counter (no per-frame sort or temp objects)
+      this.opponentProgressBuf.length = 0;
+      this.remoteTelemetryMap.forEach((rt) => {
+        this.opponentProgressBuf.push(rt.progress);
+      });
+      this.lastKnownPosition = computeRacePosition(totalProgress, this.opponentProgressBuf);
+
       const gIdx = Math.max(0, Math.min(5, Math.abs(activeGear) - 1));
       const gCapKmh = activeGear === -1 ? stats.topSpeed * 0.32 : stats.topSpeed * gearMaxFrac[gIdx];
       const gMinKmh = activeGear <= 1 ? 0 : stats.topSpeed * gearMaxFrac[gIdx - 1] * 0.78;
@@ -1532,18 +1801,43 @@ export class RacingEngine {
         1,
       );
 
-      const minimapRacers = [
-        { id: this.config.selfId, x: this.px, z: this.pz, isSelf: true, color: '#F59E0B' },
-      ];
+      // Reuse pooled minimap dot objects to avoid GC churn on every HUD emit
+      this.minimapRacersBuf.length = 0;
+      let selfDot = this.minimapDotPool[0];
+      if (!selfDot) {
+        selfDot = { id: this.config.selfId, x: this.px, z: this.pz, isSelf: true, color: '#F59E0B' };
+        this.minimapDotPool[0] = selfDot;
+      } else {
+        selfDot.id = this.config.selfId;
+        selfDot.x = this.px;
+        selfDot.z = this.pz;
+        selfDot.isSelf = true;
+        selfDot.color = '#F59E0B';
+      }
+      this.minimapRacersBuf.push(selfDot);
+
+      let slot = 1;
       this.remoteCars.forEach((entry, id) => {
-        minimapRacers.push({ id, x: entry.rig.root.position.x, z: entry.rig.root.position.z, isSelf: false, color: entry.color });
+        let dot = this.minimapDotPool[slot];
+        if (!dot) {
+          dot = { id, x: entry.rig.root.position.x, z: entry.rig.root.position.z, isSelf: false, color: entry.color };
+          this.minimapDotPool[slot] = dot;
+        } else {
+          dot.id = id;
+          dot.x = entry.rig.root.position.x;
+          dot.z = entry.rig.root.position.z;
+          dot.isSelf = false;
+          dot.color = entry.color;
+        }
+        this.minimapRacersBuf.push(dot);
+        slot++;
       });
 
       this.onHudUpdate({
         speedKmh: Math.round(speedKmh),
         maxSpeedKmh: stats.topSpeed,
         gear: activeGear,
-        gearLabel: activeGear === -1 ? 'R' : String(activeGear),
+        gearLabel: displayGear === -1 ? 'R' : String(displayGear),
         transmission: this.config.transmission,
         redline,
         rpmNorm,
@@ -1558,13 +1852,13 @@ export class RacingEngine {
         totalDriftScore: this.totalDriftScore,
         lap: Math.min(this.currentLap, this.config.laps),
         totalLaps: this.config.laps,
-        position,
-        totalRacers: Math.max(this.config.players.length, minimapRacers.length),
+        position: this.lastKnownPosition,
+        totalRacers: Math.max(this.config.players.length, this.minimapRacersBuf.length),
         wrongWay: this.wrongWay,
         elapsedMs: this.raceElapsedLocal,
         activeWeather,
         minimapPoints: this.minimapOutline,
-        minimapRacers,
+        minimapRacers: this.minimapRacersBuf,
         driftEvent: this.latestDriftEvent,
       });
     }
@@ -1598,6 +1892,13 @@ export class RacingEngine {
     window.removeEventListener('resize', this.handleResize);
     window.removeEventListener('keydown', this.handleKeyDown);
     window.removeEventListener('keyup', this.handleKeyUp);
+    const dom = this.renderer.domElement;
+    dom.removeEventListener('pointerdown', this.handleShowroomPointerDown);
+    dom.removeEventListener('pointermove', this.handleShowroomPointerMove);
+    dom.removeEventListener('pointerup', this.handleShowroomPointerUp);
+    dom.removeEventListener('pointercancel', this.handleShowroomPointerUp);
+    dom.removeEventListener('wheel', this.handleShowroomWheel);
+    dom.removeEventListener('dblclick', this.handleShowroomDoubleClick);
 
     this.crowdSystem?.dispose();
     this.builtTrack?.dispose();

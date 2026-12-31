@@ -8,7 +8,7 @@ import {
   isTierCompatible,
   RANK_TIERS,
 } from '../shared/ranking.ts';
-import { stepHandbrakeAndDrift } from './physicsMath.ts';
+import { stepHandbrakeAndDrift, stepLongitudinalSpeed } from './physicsMath.ts';
 
 describe('ranking tiers & matchmaking math', () => {
   it('maps RP boundaries to the right tier', () => {
@@ -162,5 +162,55 @@ describe('rally handbrake & powerslide physics', () => {
     });
     assert.equal(counter.isCounterSteering, true);
     assert.ok(Math.abs(counter.vRight) < 6.5, 'expected lateral slip to unwind when counter-steering');
+  });
+});
+
+describe('S-key / brake reverse behavior', () => {
+  it('brakes to zero and reverses smoothly in both auto and manual modes even when auto-gas is on', () => {
+    for (const mode of ['auto', 'manual'] as const) {
+      let v = 10;
+      for (let i = 0; i < 60; i++) {
+        v = stepLongitudinalSpeed({
+          vForward: v,
+          throttle: true, // simulates auto-gas staying active on mobile
+          braking: true, // user holds S / BRK
+          handbrake: false,
+          transmission: mode,
+          activeGear: 2,
+          statsAccel: 22,
+          statsBrakes: 26,
+          accelFactor: 1,
+          effMaxSpeed: 65,
+          maxSpeedMs: 65,
+          nitrousActive: false,
+          hasDriftBoost: false,
+          dt: 1 / 60,
+        });
+      }
+      assert.ok(v < -8, `expected ${mode} mode to reverse cleanly below -8 m/s, got ${v}`);
+    }
+  });
+
+  it('reverses briskly from standstill when holding S', () => {
+    let v = 0;
+    for (let i = 0; i < 30; i++) {
+      v = stepLongitudinalSpeed({
+        vForward: v,
+        throttle: false,
+        braking: true,
+        handbrake: false,
+        transmission: 'auto',
+        activeGear: 1,
+        statsAccel: 22,
+        statsBrakes: 26,
+        accelFactor: 1,
+        effMaxSpeed: 65,
+        maxSpeedMs: 65,
+        nitrousActive: false,
+        hasDriftBoost: false,
+        dt: 1 / 60,
+      });
+    }
+    assert.ok(v < -9, `expected brisk standstill reverse < -9 m/s, got ${v}`);
   });
 });

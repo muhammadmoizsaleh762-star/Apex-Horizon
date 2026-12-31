@@ -118,3 +118,73 @@ export function stepHandbrakeAndDrift(input: HandbrakeStepInput): HandbrakeStepO
 
   return { vForward, vRight, yaw, isCounterSteering };
 }
+
+export interface LongitudinalStepInput {
+  vForward: number;
+  throttle: boolean;
+  braking: boolean;
+  handbrake: boolean;
+  transmission: 'auto' | 'manual';
+  activeGear: number;
+  statsAccel: number;
+  statsBrakes: number;
+  accelFactor: number;
+  effMaxSpeed: number;
+  maxSpeedMs: number;
+  nitrousActive: boolean;
+  hasDriftBoost: boolean;
+  dt: number;
+}
+
+/**
+ * Clean longitudinal speed step:
+ * - Holding S / Brake overrides auto-throttle so braking and reversing always feel immediate.
+ * - Brings the car smoothly through 0 km/h and accelerates into reverse in BOTH auto and manual modes.
+ */
+export function stepLongitudinalSpeed(input: LongitudinalStepInput): number {
+  let { vForward } = input;
+  const {
+    throttle,
+    braking,
+    handbrake,
+    transmission,
+    activeGear,
+    statsAccel,
+    statsBrakes,
+    accelFactor,
+    effMaxSpeed,
+    maxSpeedMs,
+    nitrousActive,
+    hasDriftBoost,
+    dt,
+  } = input;
+
+  const reverseMaxSpeed = maxSpeedMs * 0.38;
+
+  if (braking && !handbrake) {
+    if (vForward > 1.2) {
+      vForward = Math.max(0, vForward - statsBrakes * 1.05 * dt);
+    } else {
+      // Smooth snappy reverse in both auto and manual modes when holding S / Brake
+      vForward = Math.max(-reverseMaxSpeed, vForward - statsAccel * 0.92 * dt);
+    }
+    return vForward;
+  }
+
+  if (throttle && !handbrake) {
+    if (transmission === 'manual' && activeGear === -1) {
+      if (vForward > -reverseMaxSpeed) {
+        vForward = Math.max(-reverseMaxSpeed, vForward - statsAccel * Math.max(0.85, accelFactor) * dt);
+      }
+    } else if (vForward < 0) {
+      // Pressing W while reversing quickly brakes back into forward drive
+      vForward = Math.min(0, vForward + statsBrakes * 1.1 * dt);
+    } else if (vForward < effMaxSpeed * (hasDriftBoost ? 1.12 : 1.0)) {
+      const boostAccel = nitrousActive ? 1.78 : hasDriftBoost ? 1.38 : 1.0;
+      vForward += statsAccel * accelFactor * boostAccel * dt;
+    }
+  }
+
+  return vForward;
+}
+

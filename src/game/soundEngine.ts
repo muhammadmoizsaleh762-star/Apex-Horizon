@@ -328,6 +328,34 @@ export class SoundEngine {
     setTimeout(() => this.playTone(990, 0.14, 'triangle', 0.13), 65);
   }
 
+  public playCameraShutter(): void {
+    this.unlock();
+    if (!this.initialized || !this.ctx || !this.masterGain || this.muted) return;
+    const ctx = this.ctx;
+    const t = ctx.currentTime;
+    const len = Math.floor(ctx.sampleRate * 0.06);
+    const buf = ctx.createBuffer(1, len, ctx.sampleRate);
+    const data = buf.getChannelData(0);
+    for (let i = 0; i < len; i++) {
+      data[i] = (Math.random() * 2 - 1) * Math.exp(-i / (len * 0.22));
+    }
+    const src = ctx.createBufferSource();
+    src.buffer = buf;
+    const filter = ctx.createBiquadFilter();
+    filter.type = 'highpass';
+    filter.frequency.value = 1800;
+    const gain = ctx.createGain();
+    gain.gain.setValueAtTime(0.32, t);
+    gain.gain.exponentialRampToValueAtTime(0.001, t + 0.065);
+    src.connect(filter);
+    filter.connect(gain);
+    gain.connect(this.masterGain);
+    src.start(t);
+    // Secondary crisp mechanical click
+    this.playTone(2100, 0.028, 'square', 0.06);
+    setTimeout(() => this.playTone(1350, 0.032, 'triangle', 0.05), 48);
+  }
+
   public dispose(): void {
     if (this.ctx) {
       this.ctx.close().catch(() => {});

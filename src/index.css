@@ -201,3 +201,57 @@ input[type="range"].race-slider::-moz-range-thumb {
   clip-path: polygon(50% 0%, 93% 24%, 93% 76%, 50% 100%, 7% 76%, 7% 24%);
 }
 
+.safe-area-pad {
+  padding-top: max(10px, env(safe-area-inset-top));
+  padding-bottom: max(10px, env(safe-area-inset-bottom));
+  padding-left: max(12px, env(safe-area-inset-left));
+  padding-right: max(12px, env(safe-area-inset-right));
+}
+
+@keyframes phoneRotate {
+  0%,
+  20% {
+    transform: rotate(0deg);
+  }
+  55%,
+  80% {
+    transform: rotate(-90deg);
+  }
+  100% {
+    transform: rotate(0deg);
+  }
+}
+
+.animate-phone-rotate {
+  animation: phoneRotate 2.2s cubic-bezier(0.22, 1, 0.36, 1) infinite;
+}
+
+@keyframes cameraFlash {
+  0% {
+    opacity: 0.92;
+  }
+  22% {
+    opacity: 0.72;
+  }
+  100% {
+    opacity: 0;
+  }
+}
+
+.animate-camera-flash {
+  animation: cameraFlash 0.45s cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+@keyframes loadShimmer {
+  0% {
+    transform: translateX(-120%);
+  }
+  100% {
+    transform: translateX(480%);
+  }
+}
+
+.animate-load-shimmer {
+  animation: loadShimmer 1.35s linear infinite;
+}
+

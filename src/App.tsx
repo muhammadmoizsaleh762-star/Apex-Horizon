@@ -32,7 +32,16 @@ import {
 } from './lib/profileService';
 import { getApiBaseUrl, RacingSocketClient } from './lib/socketClient';
 import { OfflineRaceController } from './lib/offlineRace';
-import { cgGameplayStart, cgGameplayStop, cgHappyTime, initCrazyGames } from './lib/crazygames';
+import { detectMobileOrTablet } from './game/deviceDetect';
+import {
+  cgGameplayStart,
+  cgGameplayStop,
+  cgHappyTime,
+  cgLoadingStart,
+  cgLoadingStop,
+  initCrazyGames,
+  isCrazyGamesMode,
+} from './lib/crazygames';
 import { computeRpDelta, deriveRpFromCareerStats, getTierFromRp } from './shared/ranking';
 import { RacingEngine, type HudTelemetrySnapshot } from './game/racingEngine';
 import { SoundEngine } from './game/soundEngine';
@@ -40,6 +49,7 @@ import { AuthModal } from './components/AuthModal';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { GaragePanel } from './components/GaragePanel';
 import { LeaderboardPanel } from './components/LeaderboardPanel';
+import { LoadingScreen } from './components/LoadingScreen';
 import { LobbyView } from './components/LobbyView';
 import { RaceHud } from './components/RaceHud';
 import { ResultsOverlay } from './components/ResultsOverlay';
@@ -58,6 +68,7 @@ interface RaceResultPayload {
   weather: WeatherId;
   laps: number;
   rpDelta?: number;
+  victoryPhotoUrl?: string | null;
 }
 
 const WEATHER_ICON: Record<WeatherId, typeof Sun> = {
@@ -102,7 +113,18 @@ function RacingApp() {
   const [hud, setHud] = useState<HudTelemetrySnapshot | null>(null);
   const [chatOpen, setChatOpen] = useState(false);
   const [raceResult, setRaceResult] = useState<RaceResultPayload | null>(null);
+  const [cameraFlash, setCameraFlash] = useState(false);
+  const [cgDisableChat, setCgDisableChat] = useState(false);
   const [quickRacePending, setQuickRacePending] = useState(false);
+  const [loadProgress, setLoadProgress] = useState(8);
+  const [loadStage, setLoadStage] = useState('Starting Apex Horizon...');
+  const [engineReady, setEngineReady] = useState(false);
+  const [sdkReady, setSdkReady] = useState(false);
+  const [loaderFading, setLoaderFading] = useState(false);
+  const [loaderVisible, setLoaderVisible] = useState(true);
+  const loadStartMsRef = useRef<number>(typeof performance !== 'undefined' ? performance.now() : 0);
+  const photoRevealTimer = useRef<number | null>(null);
+  const cgMode = isCrazyGamesMode();
 
   const activeLobbyRef = useRef<LobbyState | null>(null);
   const cgPlayingRef = useRef(false);
@@ -119,6 +141,23 @@ function RacingApp() {
       profileSaveTimer.current = window.setTimeout(() => {
         persistCloudProfile(next).catch((err) => console.error('Cloud save error:', err));
       }, 600);
+    }
+  }, []);
+
+  const handleTouchChange = useCallback(
+    (partial: Partial<{ throttle: boolean; brake: boolean; left: boolean; right: boolean; drift: boolean; nitrous: boolean }>) => {
+      engineRef.current?.setTouchInput(partial);
+    },
+    [],
+  );
+
+  const tryLockLandscape = useCallback(() => {
+    try {
+      if (!detectMobileOrTablet()) return;
+      const orient = screen.orientation as ScreenOrientation & { lock?: (mode: string) => Promise<void> };
+      orient?.lock?.('landscape')?.catch?.(() => {});
+    } catch {
+      // iOS Safari / desktop browsers ignore orientation lock safely
     }
   }, []);
 
@@ -145,7 +184,19 @@ function RacingApp() {
 
   // Firebase Auth, CrazyGames SDK & connection probe
   useEffect(() => {
-    void initCrazyGames();
+    cgLoadingStart();
+    void initCrazyGames().then((settings) => {
+      if (settings.disableChat) setCgDisableChat(true);
+      if (settings.muteAudio) {
+        setProfile((prev) => {
+          const next = { ...prev, muted: true };
+          profileRef.current = next;
+          soundRef.current?.setVolume(next.volume, true);
+          return next;
+        });
+      }
+      setSdkReady(true);
+    });
     testConnection();
     const unsub = onAuthStateChanged(auth, async (user) => {
       if (user) {
@@ -169,66 +220,170 @@ function RacingApp() {
       }
       setAuthReady(true);
     });
-    return () => unsub();
+    return () => {
+      unsub();
+      if (photoRevealTimer.current !== null) {
+        window.clearTimeout(photoRevealTimer.current);
+        photoRevealTimer.current = null;
+      }
+    };
   }, []);
 
-  // Initialize SoundEngine & RacingEngine once
+  // Initialize SoundEngine & RacingEngine once (deferred one paint frame so LoadingScreen paints immediately)
   useEffect(() => {
     const sound = new SoundEngine();
     sound.setVolume(profileRef.current.volume, profileRef.current.muted);
     soundRef.current = sound;
 
     if (!canvasMountRef.current) return;
-    const p = profileRef.current;
-    const engine = new RacingEngine(
-      canvasMountRef.current,
-      {
-        mode: 'showroom',
-        mapId: previewMap,
-        weather: previewWeather,
-        timeOfDay: previewTime,
-        laps: quickLaps,
-        selfId: 'self',
-        carId: p.activeCarId,
-        customization: p.customizations[p.activeCarId] ?? createDefaultCustomization(p.activeCarId),
-        upgrades: p.upgrades[p.activeCarId] ?? createDefaultUpgrades(),
-        controls: p.controls,
-        transmission: p.transmission,
-        steeringSensitivity: p.steeringSensitivity,
-        cameraMode: p.cameraMode,
-        countdownActive: false,
-        raceActive: false,
-        players: [],
-      },
-      sound,
-      {
-        onHudUpdate: (snap) => setHud(snap),
-        onTelemetryEmit: (data) => {
-          if (offlineRaceRef.current?.isActive()) {
-            offlineRaceRef.current.submitTelemetry(data);
-          } else {
-            socketRef.current?.sendTelemetry(data);
-          }
-        },
-        onCameraCycle: (nextCam) => {
-          updateProfile((prev) => ({ ...prev, cameraMode: nextCam }));
-        },
-        onTransmissionChange: (nextMode) => {
-          updateProfile((prev) => ({ ...prev, transmission: nextMode }));
-        },
-        onOpenChat: () => setChatOpen(true),
-      },
-    );
-    engineRef.current = engine;
+    const mountEl = canvasMountRef.current;
+    let cancelled = false;
+    let engine: RacingEngine | null = null;
+    let bootTimer: number | null = null;
+
+    const rafId = window.requestAnimationFrame(() => {
+      bootTimer = window.setTimeout(() => {
+        if (cancelled) return;
+        const p = profileRef.current;
+        engine = new RacingEngine(
+          mountEl,
+          {
+            mode: 'showroom',
+            mapId: previewMap,
+            weather: previewWeather,
+            timeOfDay: previewTime,
+            laps: quickLaps,
+            selfId: 'self',
+            carId: p.activeCarId,
+            customization: p.customizations[p.activeCarId] ?? createDefaultCustomization(p.activeCarId),
+            upgrades: p.upgrades[p.activeCarId] ?? createDefaultUpgrades(),
+            controls: p.controls,
+            transmission: p.transmission,
+            steeringSensitivity: p.steeringSensitivity,
+            cameraMode: p.cameraMode,
+            countdownActive: false,
+            raceActive: false,
+            players: [],
+          },
+          sound,
+          {
+            onHudUpdate: (snap) => setHud(snap),
+            onTelemetryEmit: (data) => {
+              if (offlineRaceRef.current?.isActive()) {
+                offlineRaceRef.current.submitTelemetry(data);
+              } else {
+                socketRef.current?.sendTelemetry(data);
+              }
+            },
+            onCameraCycle: (nextCam) => {
+              updateProfile((prev) => ({ ...prev, cameraMode: nextCam }));
+            },
+            onTransmissionChange: (nextMode) => {
+              updateProfile((prev) => ({ ...prev, transmission: nextMode }));
+            },
+            onOpenChat: () => setChatOpen(true),
+            onLoadProgress: (pct, label) => {
+              if (cancelled) return;
+              setLoadProgress(pct);
+              setLoadStage(label);
+              if (pct >= 100) {
+                setEngineReady(true);
+              }
+            },
+          },
+        );
+        engineRef.current = engine;
+      }, 0);
+    });
 
     return () => {
-      engine.dispose();
+      cancelled = true;
+      window.cancelAnimationFrame(rafId);
+      if (bootTimer !== null) window.clearTimeout(bootTimer);
+      engine?.dispose();
       engineRef.current = null;
       sound.dispose();
       soundRef.current = null;
     };
     // Mount once for stable WebGL lifecycle
     // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // Dismiss loading screen smoothly once both WebGL engine and SDK are ready
+  useEffect(() => {
+    if (!engineReady || !sdkReady || !loaderVisible) return;
+    const elapsed = (typeof performance !== 'undefined' ? performance.now() : 0) - loadStartMsRef.current;
+    const holdMs = Math.max(0, 620 - elapsed);
+    let fadeDoneTimer: number | null = null;
+    const startFadeTimer = window.setTimeout(() => {
+      setLoaderFading(true);
+      cgLoadingStop();
+      fadeDoneTimer = window.setTimeout(() => {
+        setLoaderVisible(false);
+      }, 520);
+    }, holdMs);
+    return () => {
+      window.clearTimeout(startFadeTimer);
+      if (fadeDoneTimer !== null) window.clearTimeout(fadeDoneTimer);
+    };
+  }, [engineReady, sdkReady, loaderVisible]);
+
+  const presentRaceResult = useCallback((payload: RaceResultPayload) => {
+    const rpDelta = computeRpDelta({
+      placement: payload.placement,
+      totalPlayers: activeLobbyRef.current?.players.length ?? 4,
+      driftScore: payload.driftScore,
+      currentRp: deriveRpFromCareerStats(profileRef.current),
+    });
+    if (cgPlayingRef.current) {
+      cgPlayingRef.current = false;
+      cgGameplayStop();
+    }
+
+    if (payload.placement === 1) {
+      cgHappyTime();
+      // Grab the exact finish-line frame of the player's car in 1st position
+      const victoryPhotoUrl =
+        engineRef.current?.getLastFinishPhoto() ?? engineRef.current?.captureFinishPhoto() ?? null;
+      soundRef.current?.playCameraShutter();
+      setCameraFlash(true);
+      if (photoRevealTimer.current !== null) window.clearTimeout(photoRevealTimer.current);
+      photoRevealTimer.current = window.setTimeout(() => {
+        setCameraFlash(false);
+        setRaceResult({ ...payload, rpDelta, victoryPhotoUrl });
+        photoRevealTimer.current = null;
+      }, 460);
+    } else {
+      setRaceResult({ ...payload, rpDelta, victoryPhotoUrl: null });
+    }
+
+    setProfile((prev) => {
+      const updated: PlayerProfile = {
+        ...prev,
+        credits: prev.credits + payload.rewardCredits,
+        xp: prev.xp + payload.rewardXp,
+        wins: prev.wins + (payload.placement === 1 ? 1 : 0),
+        racesPlayed: prev.racesPlayed + 1,
+        totalDriftScore: prev.totalDriftScore + payload.driftScore,
+      };
+      profileRef.current = updated;
+      saveGuestProfile(updated);
+      if (!updated.isGuest) {
+        persistCloudProfile(updated).catch(console.error);
+        recordRaceOutcomeAndLeaderboard({
+          profile: updated,
+          mapId: payload.mapId,
+          weather: payload.weather,
+          laps: payload.laps,
+          placement: payload.placement,
+          rewardCredits: payload.rewardCredits,
+          driftScore: payload.driftScore,
+          finishTimeMs: payload.finishTimeMs,
+          bestLapMs: payload.bestLapMs,
+        }).catch(console.error);
+      }
+      return updated;
+    });
   }, []);
 
   // Initialize WebSocket client once + REST lobby bootstrap
@@ -302,46 +457,7 @@ function RacingApp() {
         engineRef.current?.updateRemoteTelemetry(racers);
       },
       onRaceFinishedSelf: (payload) => {
-        const rpDelta = computeRpDelta({
-          placement: payload.placement,
-          totalPlayers: activeLobbyRef.current?.players.length ?? 4,
-          driftScore: payload.driftScore,
-          currentRp: deriveRpFromCareerStats(profileRef.current),
-        });
-        setRaceResult({ ...payload, rpDelta });
-        if (cgPlayingRef.current) {
-          cgPlayingRef.current = false;
-          cgGameplayStop();
-        }
-        if (payload.placement === 1) cgHappyTime();
-        // Apply reward credits/XP & persist
-        setProfile((prev) => {
-          const updated: PlayerProfile = {
-            ...prev,
-            credits: prev.credits + payload.rewardCredits,
-            xp: prev.xp + payload.rewardXp,
-            wins: prev.wins + (payload.placement === 1 ? 1 : 0),
-            racesPlayed: prev.racesPlayed + 1,
-            totalDriftScore: prev.totalDriftScore + payload.driftScore,
-          };
-          profileRef.current = updated;
-          saveGuestProfile(updated);
-          if (!updated.isGuest) {
-            persistCloudProfile(updated).catch(console.error);
-            recordRaceOutcomeAndLeaderboard({
-              profile: updated,
-              mapId: payload.mapId,
-              weather: payload.weather,
-              laps: payload.laps,
-              placement: payload.placement,
-              rewardCredits: payload.rewardCredits,
-              driftScore: payload.driftScore,
-              finishTimeMs: payload.finishTimeMs,
-              bestLapMs: payload.bestLapMs,
-            }).catch(console.error);
-          }
-          return updated;
-        });
+        presentRaceResult(payload);
       },
       onChatMessage: (msg) => {
         setChatMessages((prev) => (prev.some((m) => m.id === msg.id) ? prev : [...prev.slice(-49), msg]));
@@ -427,7 +543,12 @@ function RacingApp() {
     setAuthModalOpen(true);
   };
 
-  const startOfflineQuickRace = () => {
+  const startOfflineQuickRace = (overrides?: {
+    mapId?: MapId;
+    weather?: WeatherId;
+    timeOfDay?: TimeOfDayId;
+    laps?: number;
+  }) => {
     const offline = new OfflineRaceController({
       onLobbyState: (lobby) => {
         setSelfSocketId('local_self');
@@ -445,45 +566,7 @@ function RacingApp() {
         engineRef.current?.updateRemoteTelemetry(racers);
       },
       onRaceFinishedSelf: (payload) => {
-        const rpDelta = computeRpDelta({
-          placement: payload.placement,
-          totalPlayers: activeLobbyRef.current?.players.length ?? 4,
-          driftScore: payload.driftScore,
-          currentRp: deriveRpFromCareerStats(profileRef.current),
-        });
-        setRaceResult({ ...payload, rpDelta });
-        if (cgPlayingRef.current) {
-          cgPlayingRef.current = false;
-          cgGameplayStop();
-        }
-        if (payload.placement === 1) cgHappyTime();
-        setProfile((prev) => {
-          const updated: PlayerProfile = {
-            ...prev,
-            credits: prev.credits + payload.rewardCredits,
-            xp: prev.xp + payload.rewardXp,
-            wins: prev.wins + (payload.placement === 1 ? 1 : 0),
-            racesPlayed: prev.racesPlayed + 1,
-            totalDriftScore: prev.totalDriftScore + payload.driftScore,
-          };
-          profileRef.current = updated;
-          saveGuestProfile(updated);
-          if (!updated.isGuest) {
-            persistCloudProfile(updated).catch(console.error);
-            recordRaceOutcomeAndLeaderboard({
-              profile: updated,
-              mapId: payload.mapId,
-              weather: payload.weather,
-              laps: payload.laps,
-              placement: payload.placement,
-              rewardCredits: payload.rewardCredits,
-              driftScore: payload.driftScore,
-              finishTimeMs: payload.finishTimeMs,
-              bestLapMs: payload.bestLapMs,
-            }).catch(console.error);
-          }
-          return updated;
-        });
+        presentRaceResult(payload);
       },
     });
     offlineRaceRef.current = offline;
@@ -492,18 +575,24 @@ function RacingApp() {
       carId: profile.activeCarId,
       customization: profile.customizations[profile.activeCarId] ?? createDefaultCustomization(profile.activeCarId),
       upgrades: profile.upgrades[profile.activeCarId] ?? createDefaultUpgrades(),
-      mapId: previewMap,
-      weather: previewWeather,
-      timeOfDay: previewTime,
-      laps: quickLaps,
+      mapId: overrides?.mapId ?? previewMap,
+      weather: overrides?.weather ?? previewWeather,
+      timeOfDay: overrides?.timeOfDay ?? previewTime,
+      laps: overrides?.laps ?? quickLaps,
       playerRp: deriveRpFromCareerStats(profile),
     });
   };
 
-  const handleQuickRace = () => {
+  const handleQuickRace = (overrides?: {
+    mapId?: MapId;
+    weather?: WeatherId;
+    timeOfDay?: TimeOfDayId;
+    laps?: number;
+  }) => {
     soundRef.current?.unlock();
+    tryLockLandscape();
     if (!connected || !socketRef.current) {
-      startOfflineQuickRace();
+      startOfflineQuickRace(overrides);
       return;
     }
     offlineRaceRef.current?.stop();
@@ -511,10 +600,10 @@ function RacingApp() {
     socketRef.current.createLobby({
       name: `${profile.racerName}'s Race`,
       isPrivate: true,
-      mapId: previewMap,
-      weather: previewWeather,
-      timeOfDay: previewTime,
-      laps: quickLaps,
+      mapId: overrides?.mapId ?? previewMap,
+      weather: overrides?.weather ?? previewWeather,
+      timeOfDay: overrides?.timeOfDay ?? previewTime,
+      laps: overrides?.laps ?? quickLaps,
       maxPlayers: 6,
       playerName: profile.racerName,
       carId: profile.activeCarId,
@@ -610,6 +699,51 @@ function RacingApp() {
     }
   };
 
+  const handleRematch = () => {
+    soundRef.current?.unlock();
+    tryLockLandscape();
+    const rematchCfg = raceResult
+      ? {
+          mapId: raceResult.mapId,
+          weather: raceResult.weather,
+          timeOfDay: activeLobby?.timeOfDay ?? previewTime,
+          laps: raceResult.laps,
+        }
+      : {
+          mapId: previewMap,
+          weather: previewWeather,
+          timeOfDay: previewTime,
+          laps: quickLaps,
+        };
+    setRaceResult(null);
+    setCountdown(null);
+    setChatOpen(false);
+    setCameraFlash(false);
+
+    if (offlineRaceRef.current?.isActive()) {
+      startOfflineQuickRace(rematchCfg);
+      return;
+    }
+    if (activeLobby && activeLobby.hostId === selfSocketId && connected && socketRef.current) {
+      setQuickRacePending(true);
+      socketRef.current.returnToLobby();
+      return;
+    }
+    socketRef.current?.leaveLobby();
+    setActiveLobby(null);
+    handleQuickRace(rematchCfg);
+  };
+
+  const handleMainMenuFromResults = () => {
+    handleLeaveRace();
+    setTab('play');
+  };
+
+  const handleOpenControlsFromResults = () => {
+    handleLeaveRace();
+    setTab('settings');
+  };
+
   const levelInfo = getLevelFromXp(profile.xp);
   const playerRp = deriveRpFromCareerStats(profile);
   const playerRank = getTierFromRp(playerRp);
@@ -617,7 +751,20 @@ function RacingApp() {
   return (
     <div className="relative w-full h-full overflow-hidden bg-[#080B10]">
       {/* Dedicated Isolated Full-Viewport 3D WebGL Canvas */}
-      <div ref={canvasMountRef} className="fixed inset-0 z-0" />
+      <div
+        ref={canvasMountRef}
+        className={`fixed inset-0 z-0 ${!isRacingScreen ? 'cursor-grab active:cursor-grabbing' : ''}`}
+      />
+
+      {/* Finish-line Camera Shutter Flash (only on 1st place live photo capture) */}
+      {cameraFlash && (
+        <div className="fixed inset-0 z-50 bg-white pointer-events-none animate-camera-flash" />
+      )}
+
+      {/* Boot Loading Screen (fades out cleanly once WebGL engine & SDK are ready) */}
+      {loaderVisible && (
+        <LoadingScreen progress={loadProgress} stage={loadStage} fading={loaderFading} />
+      )}
 
       {/* Subtle Bottom-Left Gradient Scrim on Home screen for crisp copy legibility */}
       {!isRacingScreen && tab === 'play' && (
@@ -685,23 +832,25 @@ function RacingApp() {
                 {profile.credits.toLocaleString()} CR
               </span>
             </div>
-            {authReady && !profile.isGuest ? (
-              <button
-                onClick={() => openAuthModal('signin')}
-                title={`Account: ${profile.racerName}`}
-                className="px-3 py-1.5 rounded bg-white/[0.08] hover:bg-white/[0.15] border border-white/10 text-xs text-slate-100 flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
-              >
-                <User className="w-3.5 h-3.5 text-amber-400" />
-                <span className="hidden sm:inline">{profile.racerName}</span>
-              </button>
-            ) : (
-              <button
-                onClick={() => openAuthModal('signin')}
-                className="px-3.5 py-1.5 rounded bg-amber-500 hover:bg-amber-400 text-slate-950 text-xs font-semibold flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
-              >
-                <LogIn className="w-3.5 h-3.5" />
-                Sign In
-              </button>
+            {!cgMode && (
+              authReady && !profile.isGuest ? (
+                <button
+                  onClick={() => openAuthModal('signin')}
+                  title={`Account: ${profile.racerName}`}
+                  className="px-3 py-1.5 rounded bg-white/[0.08] hover:bg-white/[0.15] border border-white/10 text-xs text-slate-100 flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
+                >
+                  <User className="w-3.5 h-3.5 text-amber-400" />
+                  <span className="hidden sm:inline">{profile.racerName}</span>
+                </button>
+              ) : (
+                <button
+                  onClick={() => openAuthModal('signin')}
+                  className="px-3.5 py-1.5 rounded bg-amber-500 hover:bg-amber-400 text-slate-950 text-xs font-semibold flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
+                >
+                  <LogIn className="w-3.5 h-3.5" />
+                  Sign In
+                </button>
+              )
             )}
           </div>
         </header>
@@ -821,7 +970,7 @@ function RacingApp() {
 
             <div className="flex flex-wrap items-center gap-3 pt-1">
               <button
-                onClick={handleQuickRace}
+                onClick={() => handleQuickRace()}
                 className="px-7 py-3 bg-amber-500 hover:bg-amber-400 text-slate-950 font-display text-lg font-bold tracking-wide rounded flex items-center gap-2 transition-colors cursor-pointer"
               >
                 <Play className="w-5 h-5 fill-current" />
@@ -847,9 +996,13 @@ function RacingApp() {
             </div>
           </div>
 
-          <div className="hidden sm:flex items-center justify-between text-xs text-slate-400">
+          <div className="hidden sm:flex items-center justify-between text-xs text-slate-300/90">
             <span>WASD / Arrows Drive · Space Handbrake · Shift Nitro · Q/E Gears · C Camera</span>
-            <span>{connected ? `${playersOnline} online` : 'Connecting...'}</span>
+            <span className="flex items-center gap-3">
+              <span className="text-amber-300/85">Drag to orbit · Scroll to zoom</span>
+              <span className="text-slate-600">·</span>
+              <span>{connected ? `${playersOnline} online` : cgMode ? 'Offline ready' : 'Connecting...'}</span>
+            </span>
           </div>
         </div>
       )}
@@ -914,6 +1067,7 @@ function RacingApp() {
           onToggleReady={(ready) => socketRef.current?.updatePlayer({ ready })}
           onStartRace={() => {
             soundRef.current?.unlock();
+            tryLockLandscape();
             socketRef.current?.startRace();
           }}
           onSendChat={(text) => socketRef.current?.sendChat(text)}
@@ -943,10 +1097,14 @@ function RacingApp() {
         <RaceHud
           hud={hud}
           countdown={countdown}
-          chat={chatMessages}
-          chatOpen={chatOpen}
-          onToggleChat={setChatOpen}
-          onSendChat={(text) => socketRef.current?.sendChat(text)}
+          chat={cgDisableChat ? [] : chatMessages}
+          chatOpen={cgDisableChat ? false : chatOpen}
+          onToggleChat={(open) => {
+            if (!cgDisableChat) setChatOpen(open);
+          }}
+          onSendChat={(text) => {
+            if (!cgDisableChat) socketRef.current?.sendChat(text);
+          }}
           cameraMode={profile.cameraMode}
           onCycleCamera={() => {
             const order: CameraMode[] = ['chase', 'far', 'bumper', 'hood'];
@@ -966,7 +1124,7 @@ function RacingApp() {
             }))
           }
           onShiftGear={(delta) => engineRef.current?.shiftGear(delta)}
-          onTouchChange={(partial) => engineRef.current?.setTouchInput(partial)}
+          onTouchChange={handleTouchChange}
         />
       )}
 
@@ -984,10 +1142,15 @@ function RacingApp() {
           laps={raceResult.laps}
           selfId={selfSocketId}
           isHost={activeLobby.hostId === selfSocketId}
-          isGuest={profile.isGuest}
+          isOffline={Boolean(offlineRaceRef.current?.isActive())}
+          isGuest={cgMode ? false : profile.isGuest}
           rpDelta={raceResult.rpDelta}
           currentRp={playerRp}
-          onOpenAuth={() => openAuthModal('signup')}
+          victoryPhotoUrl={raceResult.victoryPhotoUrl}
+          onOpenAuth={cgMode ? undefined : () => openAuthModal('signup')}
+          onRematch={handleRematch}
+          onMainMenu={handleMainMenuFromResults}
+          onOpenControls={handleOpenControlsFromResults}
           onReturnLobby={handleReturnFromResults}
           onOpenGarage={() => {
             handleLeaveRace();
